@@ -321,6 +321,10 @@ int main(int argc, char **argv)
         {"shapes-2-odd",    0, {2147483641, 1610612733},                    11, 13, 15, 2, 4, 8},
         {"shapes-3-odd",    0, {2147483641, 1610612733, 2147483643},        11, 13, 15, 2, 4, 8},
         {"shapes-2-large-t", 0, {2147483641, 1610612733},                   11, 13, 15, 16, 32, 64},
+        // two longest runs of even length (palindromic cores, the core is not in the middle), a shape and its reverse, 4 shapes
+        {"shape-two-runs",  0, {536854527},                                 9, 11, 13, 2, 4, 8},
+        {"shapes-mirrored", 0, {549755579099, 471022436351},                11, 13, 15, 2, 4, 8},
+        {"shapes-4",        0, {536149491687, 509952393215, 549754925919, 463856438135}, 11, 13, 15, 2, 4, 8},
     };
     std::vector<uint64_t> thresholds = thresholds_arg.empty() ? std::vector<uint64_t>{0, 1, 2, 3, 4, 6, 9, 17, 33, 100, 1000} : thresholds_arg;
     if (quick) {
@@ -349,13 +353,17 @@ int main(int argc, char **argv)
         for (const uint8_t level : {1, 2, 3})
         for (const bool ht : {true, false})
         for (const bool loc : {false, true})
-        for (const uint64_t t : thresholds) {
+        for (const uint64_t t : thresholds)
+        // shapes with hash tables and locate: all cores in lists (but the palindromic ones), some, none (RSHash::core_limit)
+        for (const uint64_t core_limit : {1000000, 5, 0}) {
+            if (core_limit != 0 && !(use_shapes && ht && loc))
+                continue;
             // the threshold is only supported for locate (rshash build -t needs --loc)
             if (t > 0 && !loc)
                 continue;
             ref.t = t;
             std::ostringstream label;
-            label << config.name << " level=" << int(level) << " ht=" << ht << " loc=" << loc << " t=" << t;
+            label << config.name << " level=" << int(level) << " ht=" << ht << " loc=" << loc << " t=" << t << " core-limit=" << core_limit;
 
             // a threshold needs minimisers of odd length on all levels: the build has to reject the others
             const uint8_t ms[] = {config.m1, config.m2, config.m3};
@@ -370,6 +378,7 @@ int main(int argc, char **argv)
                 RSHash index = use_shapes
                     ? RSHash(shapes, level, config.m1, config.m2, config.m3, config.t1, config.t2, config.t3, t, loc, ht)
                     : RSHash(config.k, level, config.m1, config.m2, config.m3, config.t1, config.t2, config.t3, t, loc, ht);
+                index.set_core_limit(core_limit);
                 try {
                     index.build(text);
                     index.save(index_file);

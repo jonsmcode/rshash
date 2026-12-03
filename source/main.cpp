@@ -40,6 +40,7 @@ struct cmd_arguments {
     bool no_last_level{false};
     bool first{false};
     bool threads{true};
+    uint64_t core_limit{1000};
     std::vector<uint64_t> shape{std::numeric_limits<uint64_t>::max()};
 };
 
@@ -63,6 +64,7 @@ void initialise_argument_parser(sharg::parser &parser, cmd_arguments &args)
     parser.add_flag(args.no_last_level, sharg::config{.long_id = "no-last-level", .description = "do not store the k-mers/shapes with frequent minimisers on all levels (no last level, not exact)"});
     parser.add_flag(args.first, sharg::config{.long_id = "first", .description = "lookup: stop the search in a query at its first found k-mer/shape"});
     parser.add_option(args.threads, sharg::config{.long_id = "threads", .description = "build the last level with one thread per structure (2 per shape)"});
+    parser.add_option(args.core_limit, sharg::config{.long_id = "core-limit", .description = "build with --loc and shapes: the cores (the part all shapes share) with frequent minimisers on all levels are stored with lists of their positions if they occur at most this often, the shapes of the other cores in hash tables (larger, but no list has to be scanned). 0: all shapes in hash tables"});
     parser.add_option(args.shape, sharg::config{.long_id = "shape", .description = "shape value. multiple values can be given."});
 }
 
@@ -147,6 +149,7 @@ int main(int argc, char** argv)
         }
         index.set_parallel_last_level(args.threads);
         index.set_store_last_level(!args.no_last_level);
+        index.set_core_limit(args.core_limit);
         index.build(text);
         index.save(args.d);
     }

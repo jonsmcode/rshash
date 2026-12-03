@@ -132,6 +132,14 @@ inline bool RSHash::lookup_last_level(const uint64_t kmer, const uint64_t kmer_h
 {
     if(!store_last_level)
         return false;
+    if constexpr (use_ht && locate && no_shapes > 0) {
+        if(core_lists) {
+            uint64_t no_positions = 0;
+            const CoreMap::Result result = core_map.query<true>({kmer, kmer_hi}, {kmer_rc, kmer_rc_hi}, active, no_positions);
+            if(result != CoreMap::Result::in_tables)
+                return result == CoreMap::Result::found;
+        }
+    }
     if constexpr (use_ht) {
         if constexpr (locate)
             return contains_impl<no_shapes>(canonical_maps, hashmaps, shapes.shapes, number_symmetric, kmer, kmer_hi, kmer_rc, kmer_rc_hi, active);

@@ -197,7 +197,9 @@ inline std::vector<uint64_t> pack_dna4_to_uint64(const std::vector<seqan3::bitpa
     if (shift != 0)
         packed.push_back(word);
 
-    packed.push_back(UINT64_MAX); // padding
+    // padding, access() of a window at the text end reads up to two words behind the text
+    packed.push_back(UINT64_MAX);
+    packed.push_back(UINT64_MAX);
 
     return packed;
 }
@@ -461,6 +463,164 @@ RSHash::EF RSHash::build_level(const size_t idx, const std::vector<KeyValue>& pa
 }
 
 
+// runs f(begin, end) for parts of [0, n), in parallel
+template <typename F>
+static void for_each_chunk(const size_t n, const bool parallel, F &&f)
+{
+    const size_t no_threads = parallel ? std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 16) : 1;
+    std::vector<std::jthread> workers;
+    for(size_t t = 1; t < no_threads; t++)
+        workers.emplace_back([&f, n, t, no_threads]() { f(n * t / no_threads, n * (t + 1) / no_threads); });
+    f(0, n / no_threads);
+}
+
+
+// the forward or reverse placement of shape i at the core at text position core_pos: its start and the text from there.
+// returns whether it is stored, i.e. lies within one sequence and is below the k-mer/shape threshold
+bool RSHash::stored_placement(const uint64_t core_pos, const int i, const bool reverse, const Counts &counts,
+    uint64_t &start, mask128_t &bases)
+{
+    const Shape64 &shape = shapes.shapes[i];
+    uint64_t sequence_begin, sequence_end;
+    check_overlap(core_pos, sequence_begin, sequence_end, 1);
+    start = core_pos - shapes.overlap + (reverse ? shape.w_rev_dist_right : shape.w_dist_right);
+    if(start < sequence_begin || start + shape.length > sequence_end)
+        return false;
+    bases = access(start);
+    if(threshold == 0)
+        return true;
+
+    // the value of the shape in the queries that are found here, see process_freq_kmers
+    const uint64_t value = pext128(reverse ? crc128(bases, shape.length) : bases, shape.mask);
+    const auto it = counts[i].find(value);
+    return it == counts[i].end() || it->second < threshold;
+}
+
+
+// fills core_map with the cores of the frequent super-k-mers, returns the positions of the cores that are only marked
+// there and whose shapes have to be stored in the hash tables (see CoreMap)
+std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& input,
+    const std::vector<SkmerInfo> &freq_skmers, const Counts &counts)
+{
+    std::vector<KeyValue> cores;
+    for(const auto &skmer_info : freq_skmers) {
+        uint32_t pos = endpoints.select(skmer_info.seq_id + 1) + skmer_info.start;
+        auto skmer = input[skmer_info.seq_id] | std::views::drop(skmer_info.start) | std::views::take(skmer_info.end - skmer_info.start);
+        for(auto &&core : skmer | rshash::views::kmer_view({.window_size = k}))
+            cores.push_back({std::min<uint64_t>(core.value, core.value_rev), pos++});
+    }
+    sort_unique(cores);
+
+    // the flanks and the bits of the tests of every position
+    struct Flanks { uint64_t left, right; };
+    std::vector<Flanks> flanks(cores.size());
+    for_each_chunk(cores.size(), parallel_last_level, [&](const size_t begin, const size_t end) {
+        for(size_t j = begin; j < end; j++) {
+            const uint64_t pos = cores[j].value;
+            mask128_t window = access(pos - shapes.overlap);
+            const int orientation = pext128(window, core_map.core_mask) != cores[j].key;
+            if(orientation)
+                window = crc128(window, window_size);
+
+            bool stored[2 * CoreMap::max_tests];
+            uint64_t start;
+            mask128_t bases;
+            for(int i = 0; i < number_shapes; i++)
+                for(const bool reverse : {false, true})
+                    stored[2*i + reverse] = stored_placement(pos, i, reverse, counts, start, bases);
+
+            Flanks f{pext128(window, core_map.left_mask), pext128(window, core_map.right_mask)};
+            for(int o = 0; o < 2; o++) {
+                for(int t = 0; t < core_map.no_tests[o]; t++) {
+                    const CoreMap::Test &test = core_map.tests[o][t];
+                    // queries with the orientation of the text window find the forward placement, the others the reverse
+                    const bool reverse = orientation != o;
+                    if((reverse ? test.reverse : test.forward) && stored[2*test.shape + reverse])
+                        (o ? f.right : f.left) |= core_map.test_bit(o, t);
+                }
+            }
+            flanks[j] = f;
+        }
+    });
+    auto is_stored = [&](const size_t j) {
+        return (flanks[j].left >> core_map.left_width) != 0 || (flanks[j].right >> core_map.right_width) != 0;
+    };
+
+    // calls f(core, begin, end, number of stored positions, in the hash tables) for every core with stored positions
+    auto for_each_core = [&](auto &&f) {
+        for(size_t begin = 0, end = 0; begin < cores.size(); begin = end) {
+            const uint64_t core = cores[begin].key;
+            size_t stored = 0;
+            for(end = begin; end < cores.size() && cores[end].key == core; end++)
+                stored += is_stored(end);
+            if(stored > 0)
+                f(core, begin, end, stored, stored > core_limit || core == crc(core, k));
+        }
+    };
+    size_t no_cores = 0, no_positions = 0, no_table_cores = 0;
+    for_each_core([&](uint64_t, size_t, size_t, const size_t stored, const bool in_tables) {
+        no_cores++;
+        no_table_cores += in_tables;
+        no_positions += in_tables ? 0 : stored;
+    });
+
+    std::vector<uint32_t> table_positions;
+    core_map.index.reserve(no_cores);
+    bits::compact_vector::builder left(no_positions, core_map.left_width + core_map.no_tests[0]);
+    bits::compact_vector::builder right(no_positions, core_map.right_width + core_map.no_tests[1]);
+    bits::compact_vector::builder positions(no_positions, std::bit_width(endpoints.size()));
+    uint32_t offset = 0;
+    for_each_core([&](const uint64_t core, const size_t begin, const size_t end, const size_t stored, const bool in_tables) {
+        core_map.index.emplace(core, CoreMap::Entry{.offset = offset, .size = in_tables ? 0 : static_cast<uint32_t>(stored)});
+        for(size_t j = begin; j < end; j++) {
+            if(!is_stored(j))
+                continue;
+            if(in_tables) {
+                table_positions.push_back(cores[j].value);
+                continue;
+            }
+            left.push_back(flanks[j].left);
+            right.push_back(flanks[j].right);
+            positions.push_back(cores[j].value);
+            offset++;
+        }
+    });
+    left.build(core_map.left);
+    right.build(core_map.right);
+    positions.build(core_map.positions);
+    std::cout << "cores: " << no_cores << ", " << no_positions << " positions in lists, " << no_table_cores << " cores with "
+              << table_positions.size() << " positions in hash tables\n";
+
+    return table_positions;
+}
+
+
+// the sorted (value, position) pairs of a hash table of shape i for the cores at the given positions: the forward or
+// reverse values, or the canonical values of a symmetric shape (see process_freq_kmers and process_canonical_shapes)
+std::vector<KeyValue> RSHash::core_shapes(const std::vector<uint32_t> &core_positions, const int i, const bool reverse,
+    const bool canonical, const Counts &counts)
+{
+    const Shape64 &shape = shapes.shapes[i];
+    std::vector<KeyValue> pairs;
+    uint64_t start;
+    mask128_t bases;
+    for(const uint32_t pos : core_positions) {
+        if(!canonical) {
+            if(stored_placement(pos, i, reverse, counts, start, bases))
+                pairs.push_back({pext128(bases, reverse ? shape.mask_rev : shape.mask), static_cast<uint32_t>(start)});
+            continue;
+        }
+        // the placements differ if the core is not in the middle of the shape (a shape with several longest runs)
+        for(const bool rev : {false, true})
+            if(stored_placement(pos, i, rev, counts, start, bases))
+                pairs.push_back({std::min(pext128(bases, shape.mask), pext128(crc128(bases, shape.length), shape.mask)), static_cast<uint32_t>(start)});
+    }
+    sort_unique(pairs);
+
+    return pairs;
+}
+
+
 void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& input,
     const std::vector<SkmerInfo> &freq_skmers)
 {
@@ -482,7 +642,7 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
     // k-mer/shape threshold: the frequencies (number of text positions of the canonical k-mer, of the shape value on
     // both strands) of the k-mers/shapes on the last level, counted up to threshold. all occurrences of a k-mer/shape
     // with frequent minimisers on all levels are on the last level, so these are their exact frequencies
-    std::vector<gtl::flat_hash_map<uint64_t, uint16_t>> counts(threshold > 0 ? no_shapes : 0);
+    Counts counts(threshold > 0 ? no_shapes : 0);
     if(threshold > 0) {
         std::cout << "count last level k-mers/shapes...\n";
         auto skip = [](uint64_t, uint32_t) {};
@@ -620,7 +780,16 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
                 });
             });
 #else
-            for_each_structure([&](const size_t j) { maps[j] = FlatMap::from_sorted(collect_sorted(j)); });
+            core_lists = core_limit > 0 && number_shapes > 0 && core_map.initialise(shapes);
+            if(core_lists) {
+                const std::vector<uint32_t> core_positions = build_core_map(input, freq_skmers, counts);
+                for_each_structure([&](const size_t j) {
+                    const auto [i, kind] = structures[j];
+                    maps[j] = FlatMap::from_sorted(core_shapes(core_positions, i, kind == Kind::reverse, kind == Kind::canonical, counts));
+                });
+            }
+            else
+                for_each_structure([&](const size_t j) { maps[j] = FlatMap::from_sorted(collect_sorted(j)); });
 #endif
             for(size_t j = 0; j < no_structures; j++)
                 (j < no_canonical ? canonical_maps : hashmaps).push_back(std::move(maps[j]));
@@ -780,11 +949,12 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
 
     // print_freq_skmers(input, freq_skmers);
 
-    std::cout << (store_last_level ? "build last level...\n" : "no last level, dropped...\n") << freq_kmers << " frequent kmers\n";
-    last_level(input, freq_skmers);
-
+    // the last level reads the bases around the cores from the text (build_core_map)
     std::cout << "copy text...\n";
     text = pack_dna4_to_uint64(input);
+
+    std::cout << (store_last_level ? "build last level...\n" : "no last level, dropped...\n") << freq_kmers << " frequent kmers\n";
+    last_level(input, freq_skmers);
 
     print_info();
 }

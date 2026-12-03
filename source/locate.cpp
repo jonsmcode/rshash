@@ -81,6 +81,14 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
     if(!store_last_level)
         return false;
 
+    if constexpr (use_ht && no_shapes > 0) {
+        if(core_lists) {
+            const CoreMap::Result result = core_map.query<false>({kmer, kmer_hi}, {kmer_rc, kmer_rc_hi}, active, no_positions);
+            if(result != CoreMap::Result::in_tables)
+                return result == CoreMap::Result::found;
+        }
+    }
+
     // the canonical structures (k-mers, symmetric shapes) and the forward and reverse structures of the other shapes
     // (see number_symmetric); all occurrences of all structures are counted (windows found by several shapes are
     // counted several times)

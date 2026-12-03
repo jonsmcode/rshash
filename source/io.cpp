@@ -114,6 +114,30 @@ void load(Archive& ar, FlatMap& map) {
 }
 
 
+template <class Archive>
+void save(Archive& ar, const CoreMap& map) {
+    ar(static_cast<std::size_t>(map.index.size()));
+    for (const auto& [core, entry] : map.index)
+        ar(core, entry.offset, entry.size);
+    ar(map.left, map.right, map.positions);
+}
+
+template <class Archive>
+void load(Archive& ar, CoreMap& map) {
+    std::size_t size;
+    ar(size);
+    map.index.clear();
+    map.index.reserve(size);
+    for (std::size_t i = 0; i < size; ++i) {
+        uint64_t core;
+        CoreMap::Entry entry;
+        ar(core, entry.offset, entry.size);
+        map.index.emplace(core, entry);
+    }
+    ar(map.left, map.right, map.positions);
+}
+
+
 int RSHash::save(const std::filesystem::path &filepath) {
     std::ofstream out(filepath, std::ios::binary);
     cereal::BinaryOutputArchive archive(out);
@@ -130,6 +154,9 @@ int RSHash::save(const std::filesystem::path &filepath) {
         archive(ef);
     archive(store_last_level);
     archive(number_symmetric, shape_order, canonical_sets, canonical_maps);
+    archive(core_lists);
+    if(core_lists)
+        archive(core_map);
 
     out.close();
     return 0;
@@ -170,6 +197,14 @@ int RSHash::load(const std::filesystem::path &filepath) {
             std::swap(canonical_sets, hashsets);
             std::swap(canonical_maps, hashmaps);
         }
+    }
+    // older indexes have all shapes in the hash tables
+    core_lists = false;
+    if(in.peek() != std::ifstream::traits_type::eof())
+        archive(core_lists);
+    if(core_lists) {
+        archive(core_map);
+        core_map.initialise(shapes);
     }
     in.close();
 

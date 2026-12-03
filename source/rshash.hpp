@@ -10,6 +10,7 @@
 #include "kmer_view.hpp"
 #include "shape.hpp"
 #include "flat_map.hpp"
+#include "core_map.hpp"
 
 using namespace seqan3::literals;
 using namespace seqan3::contrib::sdsl;
@@ -112,6 +113,12 @@ private:
     std::vector<uint32_t> shape_order;
     std::vector<gtl::flat_hash_set<uint64_t>> canonical_sets;
     std::vector<FlatMap> canonical_maps;
+    // locate with shapes and hash tables: the cores (kernels) of the last level are stored with their positions and
+    // flanks in core_map, only the shapes of the cores occurring more than core_limit times are stored in hashmaps and
+    // canonical_maps (core_lists). core_limit 0: all shapes are stored in the hash tables. build option, not stored
+    uint64_t core_limit = 1000;
+    bool core_lists = false;
+    CoreMap core_map;
     // last level without hash tables: two rank structures per shape (forward, reverse),
     // the select bitvectors and offsets are only built for locate
     std::vector<sux::bits::EliasFano<sux::util::AllocType::MALLOC>> ri;
@@ -153,6 +160,10 @@ private:
     using EF = sux::bits::EliasFano<sux::util::AllocType::MALLOC>;
     EF build_level(size_t, const std::vector<KeyValue>&);
     void last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
+    using Counts = std::vector<gtl::flat_hash_map<uint64_t, uint16_t>>;
+    bool stored_placement(uint64_t, int, bool, const Counts &, uint64_t &, mask128_t &);
+    std::vector<uint32_t> build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Counts &);
+    std::vector<KeyValue> core_shapes(const std::vector<uint32_t> &, int, bool, bool, const Counts &);
     template<int level>
     inline uint64_t find_minimiser(const uint64_t, const uint64_t, size_t &, size_t &);
     template<int level>
@@ -315,6 +326,8 @@ public:
     // build the last level structures (one per shape and orientation) in parallel
     void set_parallel_last_level(bool parallel) { parallel_last_level = parallel; }
     void set_store_last_level(bool store) { store_last_level = store; }
+    // see core_limit (before build)
+    void set_core_limit(uint64_t limit) { core_limit = limit; }
     uint64_t number_unitigs() { return endpoints.rank(endpoints.size()); }
     size_t unitig_size(uint64_t unitig_id) { return endpoints.select(unitig_id+1) - endpoints.select(unitig_id) - k + 1; }
     // const inline uint64_t access(const size_t);
@@ -347,6 +360,10 @@ public:
         if(!store_last_level) {}
         else if(use_ht) {
             if(loc) {
+                if(core_lists) {
+                    freq_space += core_map.memory_bits();
+                    freq_kmers += core_map.index.size();
+                }
                 for(const auto *maps : {&canonical_maps, &hashmaps})
                     for(const auto &map : *maps) {
                         freq_space += map.memory_bits();
