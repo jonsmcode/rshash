@@ -140,6 +140,10 @@ inline bool RSHash::lookup_last_level(const uint64_t kmer, const uint64_t kmer_h
                 return result == CoreMap::Result::found;
         }
     }
+    if constexpr (use_ht && locate && no_shapes > 0) {
+        if(bitvector_tables)
+            return contains_impl<no_shapes>(canonical_bitvectors, bitvectors, shapes.shapes, number_symmetric, kmer, kmer_hi, kmer_rc, kmer_rc_hi, active);
+    }
     if constexpr (use_ht) {
         if constexpr (locate)
             return contains_impl<no_shapes>(canonical_maps, hashmaps, shapes.shapes, number_symmetric, kmer, kmer_hi, kmer_rc, kmer_rc_hi, active);

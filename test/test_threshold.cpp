@@ -325,6 +325,8 @@ int main(int argc, char **argv)
         {"shape-two-runs",  0, {536854527},                                 9, 11, 13, 2, 4, 8},
         {"shapes-mirrored", 0, {549755579099, 471022436351},                11, 13, 15, 2, 4, 8},
         {"shapes-4",        0, {536149491687, 509952393215, 549754925919, 463856438135}, 11, 13, 15, 2, 4, 8},
+        // weight 32: the value of poly-T is 2^64 - 1
+        {"shape-weight-32", 0, {17045651327},                               11, 13, 15, 2, 4, 8},
     };
     std::vector<uint64_t> thresholds = thresholds_arg.empty() ? std::vector<uint64_t>{0, 1, 2, 3, 4, 6, 9, 17, 33, 100, 1000} : thresholds_arg;
     if (quick) {
@@ -360,6 +362,9 @@ int main(int argc, char **argv)
                 continue;
             // the threshold is only supported for locate (rshash build -t needs --loc)
             if (t > 0 && !loc)
+                continue;
+            // without hash tables, the value 2^64 - 1 is not stored (see build_ef)
+            if (config.name == "shape-weight-32" && !ht)
                 continue;
             ref.t = t;
             std::ostringstream label;

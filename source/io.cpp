@@ -156,7 +156,7 @@ int RSHash::save(const std::filesystem::path &filepath) {
     archive(number_symmetric, shape_order, canonical_sets, canonical_maps);
     archive(core_lists);
     if(core_lists)
-        archive(core_map);
+        archive(core_map, canonical_bitvectors, bitvectors);
 
     out.close();
     return 0;
@@ -199,12 +199,18 @@ int RSHash::load(const std::filesystem::path &filepath) {
         }
     }
     // older indexes have all shapes in the hash tables
-    core_lists = false;
+    core_lists = bitvector_tables = false;
+    canonical_bitvectors.clear();
+    bitvectors.clear();
     if(in.peek() != std::ifstream::traits_type::eof())
         archive(core_lists);
     if(core_lists) {
         archive(core_map);
         core_map.initialise(shapes);
+        // older indexes have the shapes of the cores without lists in hash tables
+        bitvector_tables = in.peek() != std::ifstream::traits_type::eof();
+        if(bitvector_tables)
+            archive(canonical_bitvectors, bitvectors);
     }
     in.close();
 

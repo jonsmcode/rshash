@@ -498,7 +498,7 @@ bool RSHash::stored_placement(const uint64_t core_pos, const int i, const bool r
 
 
 // fills core_map with the cores of the frequent super-k-mers, returns the positions of the cores that are only marked
-// there and whose shapes have to be stored in the hash tables (see CoreMap)
+// there and whose shapes have to be stored in the tables (see CoreMap)
 std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& input,
     const std::vector<SkmerInfo> &freq_skmers, const Counts &counts)
 {
@@ -546,7 +546,7 @@ std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
         return (flanks[j].left >> core_map.left_width) != 0 || (flanks[j].right >> core_map.right_width) != 0;
     };
 
-    // calls f(core, begin, end, number of stored positions, in the hash tables) for every core with stored positions
+    // calls f(core, begin, end, number of stored positions, in the tables) for every core with stored positions
     auto for_each_core = [&](auto &&f) {
         for(size_t begin = 0, end = 0; begin < cores.size(); begin = end) {
             const uint64_t core = cores[begin].key;
@@ -589,7 +589,7 @@ std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
     right.build(core_map.right);
     positions.build(core_map.positions);
     std::cout << "cores: " << no_cores << ", " << no_positions << " positions in lists, " << no_table_cores << " cores with "
-              << table_positions.size() << " positions in hash tables\n";
+              << table_positions.size() << " positions in tables\n";
 
     return table_positions;
 }
@@ -783,15 +783,19 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
             core_lists = core_limit > 0 && number_shapes > 0 && core_map.initialise(shapes);
             if(core_lists) {
                 const std::vector<uint32_t> core_positions = build_core_map(input, freq_skmers, counts);
+                bitvector_tables = true;
+                canonical_bitvectors.resize(no_canonical);
+                bitvectors.resize(no_structures - no_canonical);
                 for_each_structure([&](const size_t j) {
                     const auto [i, kind] = structures[j];
-                    maps[j] = FlatMap::from_sorted(core_shapes(core_positions, i, kind == Kind::reverse, kind == Kind::canonical, counts));
+                    (j < no_canonical ? canonical_bitvectors[j] : bitvectors[j - no_canonical]) =
+                        BitvectorMap::from_sorted(core_shapes(core_positions, i, kind == Kind::reverse, kind == Kind::canonical, counts));
                 });
             }
             else
                 for_each_structure([&](const size_t j) { maps[j] = FlatMap::from_sorted(collect_sorted(j)); });
 #endif
-            for(size_t j = 0; j < no_structures; j++)
+            for(size_t j = 0; j < no_structures && !bitvector_tables; j++)
                 (j < no_canonical ? canonical_maps : hashmaps).push_back(std::move(maps[j]));
         }
         else {

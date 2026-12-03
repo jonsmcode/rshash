@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <immintrin.h>
 #include <gtl/phmap.hpp>
 #include "compact_vector.hpp"
 
@@ -27,13 +28,46 @@ static inline mask128_t mirror_mask(const mask128_t &mask, const unsigned length
     return mirrored;
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VBMI__)
+#define CORE_MAP_AVX512
+
+// reads 8 consecutive entries of a compact vector (width <= 57) at once. every 8th entry has the same bit offset within
+// its byte, so the shuffle is computed once for the entries first, first + 8, ...
+struct Unpack8 {
+    const char *data;
+    uint64_t width;
+    __m512i bytes, shifts, mask;
+
+    Unpack8(const bits::compact_vector &vector, const uint64_t first)
+        : data(reinterpret_cast<const char*>(vector.bits().data())), width(vector.width())
+    {
+        const __m512i bits = _mm512_add_epi64(_mm512_set1_epi64((first * width) & 7),
+            _mm512_mullo_epi64(_mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0), _mm512_set1_epi64(width)));
+        // the 8 bytes from the first byte of each entry
+        bytes = _mm512_add_epi64(_mm512_mullo_epi64(_mm512_srli_epi64(bits, 3), _mm512_set1_epi64(0x0101010101010101)),
+            _mm512_set1_epi64(0x0706050403020100));
+        shifts = _mm512_and_si512(bits, _mm512_set1_epi64(7));
+        mask = _mm512_set1_epi64((uint64_t{1} << width) - 1);
+    }
+
+    // the entries [j, j + n), 1 <= n <= 8. reads the same bytes as compact_vector::access
+    __m512i load(const uint64_t j, const uint64_t n) const
+    {
+        const uint64_t bit = j * width;
+        const unsigned no_bytes = ((bit & 7) + (n - 1) * width) / 8 + 8;
+        const __m512i x = _mm512_maskz_loadu_epi8(_bzhi_u64(~uint64_t{0}, no_bytes), data + (bit >> 3));
+        return _mm512_and_si512(_mm512_srlv_epi64(_mm512_permutexvar_epi8(bytes, x), shifts), mask);
+    }
+};
+#endif
+
 
 // last level of a locate index with shapes: the text positions of every core (the kernel all shapes share, canonical)
 // with frequent minimisers on all levels. along with each position the bases around the core that the shapes use (its
 // flanks) are stored, so a query is compared with the list of its core without accessing the text. every position is
 // stored once for all shapes and both strands.
 // the list of a core is scanned by every query with this core, so the cores with long lists (and the palindromic
-// cores, which have no orientation) are only marked here (size 0), their shapes are stored in hash tables
+// cores, which have no orientation) are only marked here (size 0), their shapes are stored in tables
 struct CoreMap {
     struct Entry {
         uint32_t offset;
@@ -142,6 +176,29 @@ struct CoreMap {
 
         uint64_t matches = 0;
         const uint64_t end = uint64_t(it->second.offset) + it->second.size;
+#ifdef CORE_MAP_AVX512
+        const Unpack8 unpack_left(left, it->second.offset), unpack_right(right, it->second.offset);
+        for(uint64_t j = it->second.offset; j < end; j += 8) {
+            const uint64_t size = std::min<uint64_t>(8, end - j);
+            const __mmask8 valid = 0xFF >> (8 - size);
+            const __m512i l = unpack_left.load(j, size), r = unpack_right.load(j, size);
+            unsigned any = 0;
+            for(int t = 0; t < n; t++) {
+                const __m512i x = _mm512_xor_si512(_mm512_and_si512(l, _mm512_set1_epi64(mask_left[t])), _mm512_set1_epi64(value_left[t]));
+                const __m512i y = _mm512_xor_si512(_mm512_and_si512(r, _mm512_set1_epi64(mask_right[t])), _mm512_set1_epi64(value_right[t]));
+                const __m512i difference = _mm512_or_si512(x, y);
+                const unsigned m = _mm512_mask_testn_epi64_mask(valid, difference, difference);
+                any |= m;
+                matches += std::popcount(m);
+            }
+            if constexpr (first) {
+                if(any)
+                    return Result::found;
+            }
+            for(; any; any &= any - 1)
+                do_not_optimize(positions.access(j + std::countr_zero(any))); // position of the core, positions.push_back(...)
+        }
+#else
         for(uint64_t j = it->second.offset; j < end; j++) {
             const uint64_t l = left.access(j), r = right.access(j);
             uint64_t m = 0;
@@ -154,6 +211,7 @@ struct CoreMap {
                 matches += m;
             }
         }
+#endif
         no_positions += matches;
 
         return matches ? Result::found : Result::absent;

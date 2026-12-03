@@ -11,6 +11,7 @@
 #include "shape.hpp"
 #include "flat_map.hpp"
 #include "core_map.hpp"
+#include "bitvector_map.hpp"
 
 using namespace seqan3::literals;
 using namespace seqan3::contrib::sdsl;
@@ -114,11 +115,15 @@ private:
     std::vector<gtl::flat_hash_set<uint64_t>> canonical_sets;
     std::vector<FlatMap> canonical_maps;
     // locate with shapes and hash tables: the cores (kernels) of the last level are stored with their positions and
-    // flanks in core_map, only the shapes of the cores occurring more than core_limit times are stored in hashmaps and
-    // canonical_maps (core_lists). core_limit 0: all shapes are stored in the hash tables. build option, not stored
-    uint64_t core_limit = 1000;
+    // flanks in core_map, only the shapes of the cores occurring more than core_limit times are stored in tables
+    // (core_lists). these are bitvectors (bitvector_tables): canonical_bitvectors and bitvectors, ordered like
+    // canonical_maps and hashmaps, which are only used by older indexes with core_lists.
+    // core_limit 0: all shapes are stored in hash tables. build option, not stored
+    uint64_t core_limit = 3000;
     bool core_lists = false;
+    bool bitvector_tables = false;
     CoreMap core_map;
+    std::vector<BitvectorMap> canonical_bitvectors, bitvectors;
     // last level without hash tables: two rank structures per shape (forward, reverse),
     // the select bitvectors and offsets are only built for locate
     std::vector<sux::bits::EliasFano<sux::util::AllocType::MALLOC>> ri;
@@ -366,6 +371,11 @@ public:
                 }
                 for(const auto *maps : {&canonical_maps, &hashmaps})
                     for(const auto &map : *maps) {
+                        freq_space += map.memory_bits();
+                        freq_kmers += map.size();
+                    }
+                for(auto *maps : {&canonical_bitvectors, &bitvectors})
+                    for(auto &map : *maps) {
                         freq_space += map.memory_bits();
                         freq_kmers += map.size();
                     }

@@ -98,6 +98,19 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
     // positions are counted times times. without hash tables the only canonical structure is the one of the k-mers,
     // ri[0]
     auto count = [&](const bool canonical, const size_t j, const uint64_t key, [[maybe_unused]] const uint64_t dist, const uint64_t times = 1) {
+        if constexpr (use_ht && no_shapes > 0) {
+            if(bitvector_tables) {
+                BitvectorMap &map = canonical ? canonical_bitvectors[j] : bitvectors[j];
+                uint64_t begin, end;
+                if(!map.find(key, begin, end))
+                    return;
+                // the positions (of the kernel) are iterated over, but not reported
+                for(uint64_t o = begin; o < end; o++) do_not_optimize(map.values.access(o) - dist + shapes.overlap); // positions.push_back(...)
+                no_positions += times * (end - begin);
+                found = true;
+                return;
+            }
+        }
         if constexpr (use_ht) {
             const auto values = (canonical ? canonical_maps[j] : hashmaps[j]).find(key);
             if(values.empty())
