@@ -30,25 +30,23 @@ struct BitvectorMap {
     BitvectorMap(BitvectorMap&&) = default;
     BitvectorMap& operator=(BitvectorMap&&) = default;
 
-    // from pairs sorted by sort_unique
-    static BitvectorMap from_sorted(std::vector<KeyValue> pairs) {
+    // from pairs sorted by sort_unique, encode(pair) returns the entry (position_entry.hpp) of the pair with width bits
+    template <typename Encode>
+    static BitvectorMap from_sorted(std::vector<KeyValue> pairs, const unsigned width, Encode &&encode) {
         BitvectorMap result;
-        uint32_t max_value = 0;
-        for (size_t i = 0; i < pairs.size(); i++) {
+        for (size_t i = 0; i < pairs.size(); i++)
             result.no_keys += (i == 0 || pairs[i].key != pairs[i-1].key);
-            max_value = std::max<uint32_t>(max_value, pairs[i].value);
-        }
 
         std::vector<uint64_t> keys;
         keys.reserve(result.no_keys);
         result.s.assign(pairs.size() / 64 + 1, 0);
-        bits::compact_vector::builder builder(pairs.size(), std::max<uint64_t>(1, std::bit_width(max_value)));
+        bits::compact_vector::builder builder(pairs.size(), width);
         for (size_t i = 0; i < pairs.size(); i++) {
             if (i == 0 || pairs[i].key != pairs[i-1].key) {
                 result.s[i / 64] |= uint64_t{1} << (i % 64);
                 keys.push_back(pairs[i].key);
             }
-            builder.push_back(pairs[i].value);
+            builder.push_back(encode(pairs[i]));
         }
         // the end of the last list
         result.s[pairs.size() / 64] |= uint64_t{1} << (pairs.size() % 64);

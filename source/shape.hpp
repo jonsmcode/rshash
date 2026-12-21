@@ -443,7 +443,9 @@ struct ShapeBorders {
     }
 };
 
-static inline ShapeBorders shape_borders(const Shapes64 &shapes)
+// centred: the shapes of the last level that differ from the shapes (--ht-shape, see centre_shape), one placement
+// each (placement 2 * shapes.shapes.size() + j for centred[j]; its forward and reverse placement are the same bases)
+static inline ShapeBorders shape_borders(const Shapes64 &shapes, const std::vector<Shape64> &centred = {})
 {
     ShapeBorders borders;
     borders.window = shapes.length;
@@ -453,6 +455,10 @@ static inline ShapeBorders shape_borders(const Shapes64 &shapes)
         borders.offset.push_back(shape.w_dist_right);
         borders.offset.push_back((int64_t) shapes.length - shape.w_rev_dist_right - shape.length);
         borders.length.push_back(shape.length);
+        borders.length.push_back(shape.length);
+    }
+    for(const Shape64 &shape : centred) {
+        borders.offset.push_back(shape.w_dist_right);
         borders.length.push_back(shape.length);
     }
     for(size_t s = 0; s < borders.offset.size(); s++) {
@@ -468,6 +474,24 @@ static inline ShapeBorders shape_borders(const Shapes64 &shapes)
     }
 
     return borders;
+}
+
+// places a shape of the last level (--ht-shape) in the middle of an aligned window of window_length bases whose
+// kernel (kernel_length bases) is in its middle as well. kernel_length <= length <= window_length and an even
+// difference: the shape then covers the kernel, and its forward and reverse placement are the same bases
+static inline void centre_shape(Shape64 &shape, const unsigned window_length, const unsigned kernel_length)
+{
+    if(shape.length < kernel_length || shape.length > window_length || (window_length - shape.length) % 2 != 0)
+        throw std::invalid_argument("hash table shape " + std::to_string(shape.value) + " has length " + std::to_string(shape.length)
+            + ", it needs a length between the kernel length " + std::to_string(kernel_length) + " and the window length "
+            + std::to_string(window_length) + " that differs from the window length by an even number");
+    const unsigned d = (window_length - shape.length) / 2;
+    shape.w_dist_right = shape.w_rev_dist_right = d;
+    shape.w_dist_left = shape.w_rev_dist_left = d;
+    shape.w_mask = mask128_shl(shape.mask, 2 * d);
+    shape.w_mask_rev = mask128_shl(shape.mask_rev, 2 * d);
+    shape.w_lo_weight = std::popcount(shape.w_mask.lo);
+    shape.w_rev_lo_weight = std::popcount(shape.w_mask_rev.lo);
 }
 
 // the query padded by borders.pad_left and borders.pad_right bases (A), without copying it

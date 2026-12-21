@@ -52,8 +52,9 @@ void RSHash::initialise_lookupfn_dispatch()
 
 void RSHash::initialise_lookupfn()
 {
+    // the placements of the hash table shapes are scanned as well (custom_ll_shapes)
     if(number_shapes > 0)
-        borders = shape_borders(shapes);
+        borders = shape_borders(shapes, custom_ll_shapes ? ll_shapes : std::vector<Shape64>{});
 
     switch (number_shapes) {
     case 0:
@@ -93,65 +94,68 @@ uint64_t RSHash::lookup(const std::vector<mask128_t> &kmers) {
 
 
 // canonical: the canonical structures (the k-mers or the first no_symmetric shapes), structures: the forward and
-// reverse structure of the other shapes (see number_symmetric)
-template <int no_shapes, typename Canonical, typename Structures>
+// reverse structure of the other shapes (see number_symmetric). shapes: the last level shapes (none: k-mers), active:
+// their placements within the query (see last_level_active)
+template <typename Canonical, typename Structures>
 inline bool contains_impl(Canonical &canonical, Structures &structures, const std::vector<Shape64>& shapes, const int no_symmetric,
     const uint64_t kmer, const uint64_t kmer_hi, const uint64_t kmer_rc, const uint64_t kmer_rc_hi, const uint64_t active)
 {
-    if constexpr (no_shapes > 0) {
-        int i = 0;
-        // symmetric shapes: the reverse value is the reverse complement of the forward value (the reverse placement
-        // covers the same bases), so only the canonical value of the forward placement is looked up
-        for(; i < no_symmetric; ++i) {
-            const Shape64 &shape = shapes[i];
-            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
-            const uint64_t shape_rev  = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
-            if((active >> (2*i)) & 1 && canonical[i].contains(std::min(shape_fwd, shape_rev)))
-                return true;
-        }
-        for(; i < no_shapes; ++i) {
-            const Shape64 &shape = shapes[i];
-            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
-            const uint64_t shape_rev  = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
-            const size_t j = 2 * (i - no_symmetric);
-
-            // only the placements within the query (bit 2i forward, 2i+1 reverse of active)
-            if(((active >> (2*i)) & 1 && structures[j].contains(shape_fwd)) ||
-               ((active >> (2*i + 1)) & 1 && structures[j + 1].contains(shape_rev)))
-                return true;
-        }
-
-        return false;
-    }
-    else
+    const int no_shapes = shapes.size();
+    if(no_shapes == 0)
         return canonical[0].contains(std::min<uint64_t>(kmer, kmer_rc));
+
+    int i = 0;
+    // symmetric shapes: the reverse value is the reverse complement of the forward value (the reverse placement
+    // covers the same bases), so only the canonical value of the forward placement is looked up
+    for(; i < no_symmetric; ++i) {
+        const Shape64 &shape = shapes[i];
+        const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
+        const uint64_t shape_rev  = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
+        if((active >> (2*i)) & 1 && canonical[i].contains(std::min(shape_fwd, shape_rev)))
+            return true;
+    }
+    for(; i < no_shapes; ++i) {
+        const Shape64 &shape = shapes[i];
+        const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
+        const uint64_t shape_rev  = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
+        const size_t j = 2 * (i - no_symmetric);
+
+        // only the placements within the query (bit 2i forward, 2i+1 reverse of active)
+        if(((active >> (2*i)) & 1 && structures[j].contains(shape_fwd)) ||
+           ((active >> (2*i + 1)) & 1 && structures[j + 1].contains(shape_rev)))
+            return true;
+    }
+
+    return false;
 }
 
 template<int no_shapes, bool use_ht, bool locate>
 inline bool RSHash::lookup_last_level(const uint64_t kmer, const uint64_t kmer_hi, const uint64_t kmer_rc, const uint64_t kmer_rc_hi, const uint64_t active)
 {
-    if(!store_last_level)
+    // without a last level: only the core lists (if any), the cores in the tables are not stored
+    if(!store_last_level && !core_lists)
         return false;
-    if constexpr (use_ht && locate && no_shapes > 0) {
+    if constexpr (use_ht && no_shapes > 0) {
         if(core_lists) {
             uint64_t no_positions = 0;
             const CoreMap::Result result = core_map.query<true>({kmer, kmer_hi}, {kmer_rc, kmer_rc_hi}, active, no_positions);
-            if(result != CoreMap::Result::in_tables)
+            if(result != CoreMap::Result::in_tables || !store_last_level)
                 return result == CoreMap::Result::found;
         }
     }
+    const uint64_t ll_active = last_level_active(active);
     if constexpr (use_ht && locate && no_shapes > 0) {
         if(bitvector_tables)
-            return contains_impl<no_shapes>(canonical_bitvectors, bitvectors, shapes.shapes, number_symmetric, kmer, kmer_hi, kmer_rc, kmer_rc_hi, active);
+            return contains_impl(canonical_bitvectors, bitvectors, ll_shapes, number_symmetric, kmer, kmer_hi, kmer_rc, kmer_rc_hi, ll_active);
     }
     if constexpr (use_ht) {
         if constexpr (locate)
-            return contains_impl<no_shapes>(canonical_maps, hashmaps, shapes.shapes, number_symmetric, kmer, kmer_hi, kmer_rc, kmer_rc_hi, active);
+            return contains_impl(canonical_maps, hashmaps, ll_shapes, number_symmetric, kmer, kmer_hi, kmer_rc, kmer_rc_hi, ll_active);
         else
-            return contains_impl<no_shapes>(canonical_sets, hashsets, shapes.shapes, number_symmetric, kmer, kmer_hi, kmer_rc, kmer_rc_hi, active);
+            return contains_impl(canonical_sets, hashsets, ll_shapes, number_symmetric, kmer, kmer_hi, kmer_rc, kmer_rc_hi, ll_active);
     }
     else
-        return contains_impl<no_shapes>(ri, ri, shapes.shapes, 0, kmer, kmer_hi, kmer_rc, kmer_rc_hi, active);
+        return contains_impl(ri, ri, ll_shapes, 0, kmer, kmer_hi, kmer_rc, kmer_rc_hi, ll_active);
 }
 
 
@@ -193,7 +197,8 @@ uint64_t RSHash::lookup1(const std::vector<mask128_t> &kmers)
         if(r1.contains(minimiser, minimiser_rank)) {
             size_t p = s1_select.select(minimiser_rank);
             size_t no_minimiser = s1_select.select(minimiser_rank+1) - p;
-            occurences += check<1, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser);
+            occurences += check<1, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
+                (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
         }
         else {
             occurences += lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
@@ -244,7 +249,8 @@ uint64_t RSHash::lookup2(const std::vector<mask128_t> &kmers)
         if(r1.contains(minimiser, minimiser_rank)) {
             size_t p = s1_select.select(minimiser_rank);
             size_t no_minimiser = s1_select.select(minimiser_rank+1) - p;
-            occurences += check<1, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser);
+            occurences += check<1, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
+                (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
             continue;
         }
 
@@ -252,7 +258,8 @@ uint64_t RSHash::lookup2(const std::vector<mask128_t> &kmers)
         if(r2.contains(minimiser, minimiser_rank)) {
             size_t p = s2_select.select(minimiser_rank);
             size_t no_minimiser = s2_select.select(minimiser_rank+1) - p;
-            occurences += check<2, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser);
+            occurences += check<2, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
+                (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
         }
         else {
             occurences += lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
@@ -303,7 +310,8 @@ uint64_t RSHash::lookup3(const std::vector<mask128_t> &kmers)
         if(r1.contains(minimiser, minimiser_rank)) {
             size_t p = s1_select.select(minimiser_rank);
             size_t no_minimiser = s1_select.select(minimiser_rank+1) - p;
-            occurences += check<1, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser);
+            occurences += check<1, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
+                (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
             continue;
         }
 
@@ -311,7 +319,8 @@ uint64_t RSHash::lookup3(const std::vector<mask128_t> &kmers)
         if(r2.contains(minimiser, minimiser_rank)) {
             size_t p = s2_select.select(minimiser_rank);
             size_t no_minimiser = s2_select.select(minimiser_rank+1) - p;
-            occurences += check<2, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser);
+            occurences += check<2, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
+                (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
             continue;
         }
 
@@ -319,7 +328,8 @@ uint64_t RSHash::lookup3(const std::vector<mask128_t> &kmers)
         if(r3.contains(minimiser, minimiser_rank)) {
             size_t p = s3_select.select(minimiser_rank);
             size_t no_minimiser = s3_select.select(minimiser_rank+1) - p;
-            occurences += check<3, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser);
+            occurences += check<3, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
+                (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
         }
         else {
             occurences += lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
@@ -748,6 +758,8 @@ bool RSHash::streaming_lookup1(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     disable_placements<no_shapes>(active, shapes_fwd, shapes_rev);
             }
 
+            const uint64_t occurences_before = occurences;
+            bool ll_queried = false;
             if(found && extend_in_text<no_shapes>(text_pos, sequence_begin, sequence_end, forward, window.value, window.value_rev, shapes_fwd, shapes_rev, text_kmer_lo, text_kmer_hi)) {
                 occurences++;
                 extensions++;
@@ -785,10 +797,14 @@ bool RSHash::streaming_lookup1(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                 }    
                 else {
                     occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
+                    ll_queried = true;
                     found = false;
                     current_neg_minimiser1 = minimiser1;
                 }
             }
+            // the last level for the windows that are not found on the levels (set_ll_always)
+            if(ll_always && !ll_queried && occurences == occurences_before)
+                occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
             if constexpr (first_hit) {
                 if(occurences)
                     break;
@@ -865,6 +881,8 @@ bool RSHash::streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     disable_placements<no_shapes>(active, shapes_fwd, shapes_rev);
             }
 
+            const uint64_t occurences_before = occurences;
+            bool ll_queried = false;
             if(found && extend_in_text<no_shapes>(text_pos, sequence_begin, sequence_end, forward, window.value, window.value_rev, shapes_fwd, shapes_rev, text_kmer_lo, text_kmer_hi)) {
                 occurences++;
                 extensions++;
@@ -927,12 +945,16 @@ bool RSHash::streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     }   
                     else {
                         occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
+                        ll_queried = true;
                         found = false;
                         current_neg_minimiser1 = minimiser1;
                         current_neg_minimiser2 = minimiser2;
                     }
                 }
             }
+            // the last level for the windows that are not found on the levels (set_ll_always)
+            if(ll_always && !ll_queried && occurences == occurences_before)
+                occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
             if constexpr (first_hit) {
                 if(occurences)
                     break;
@@ -1017,6 +1039,8 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     disable_placements<no_shapes>(active, shapes_fwd, shapes_rev);
             }
 
+            const uint64_t occurences_before = occurences;
+            bool ll_queried = false;
             if(found && extend_in_text<no_shapes>(text_pos, sequence_begin, sequence_end, forward, window.value, window.value_rev, shapes_fwd, shapes_rev, text_kmer_lo, text_kmer_hi)) {
                 occurences++;
                 extensions++;
@@ -1107,6 +1131,7 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                         }
                         else {
                             occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
+                            ll_queried = true;
                             found = false;
                             current_neg_minimiser1 = minimiser1;
                             current_neg_minimiser2 = minimiser2;
@@ -1115,6 +1140,9 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     }
                 }
             }
+            // the last level for the windows that are not found on the levels (set_ll_always)
+            if(ll_always && !ll_queried && occurences == occurences_before)
+                occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
             if constexpr (first_hit) {
                 if(occurences)
                     break;

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <immintrin.h>
 #include <gtl/phmap.hpp>
+#include <sux/bits/SimpleSelect.hpp>
+#include "EliasFano.hpp"
 #include "compact_vector.hpp"
 
 // needs shape.hpp, which has no include guard (included by rshash.hpp)
@@ -91,9 +93,74 @@ struct CoreMap {
     mask128_t core_mask{0, 0}, left_mask{0, 0}, right_mask{0, 0};
     unsigned left_width = 0, right_width = 0;
 
+    // core -> its list: a hash table (index, older indexes), or (bitvector_index) an Elias-Fano bitvector of the cores
+    // with lists (list_cores) with a select bitvector of the starts of their lists (list_starts), and a hash set of the
+    // cores whose shapes are in the tables (table_cores)
     gtl::flat_hash_map<uint64_t, Entry> index;
+    bool bitvector_index = false;
+    mutable sux::bits::EliasFano<sux::util::AllocType::MALLOC> list_cores{std::vector<uint64_t>{}, 1};
+    std::vector<uint64_t> list_starts;
+    mutable sux::bits::SimpleSelect<sux::util::AllocType::MALLOC> list_starts_select;
+    gtl::flat_hash_set<uint64_t> table_cores;
+
+    // list_starts_select points into list_starts
+    CoreMap() = default;
+    CoreMap(const CoreMap&) = delete;
+    CoreMap& operator=(const CoreMap&) = delete;
+    CoreMap(CoreMap&&) = default;
+    CoreMap& operator=(CoreMap&&) = default;
+
+    // the bitvector index from the cores with lists (sorted) and the starts of their lists (and the end of the last)
+    void build_bitvector_index(std::vector<uint64_t> cores, const std::vector<uint64_t> &starts)
+    {
+        bitvector_index = true;
+        list_starts.assign(starts.back() / 64 + 1, 0);
+        for(const uint64_t start : starts)
+            list_starts[start / 64] |= uint64_t{1} << (start % 64);
+        initialise_select();
+        const uint64_t universe = cores.empty() ? 1 : cores.back() + 1;
+        list_cores = sux::bits::EliasFano<sux::util::AllocType::MALLOC>(std::move(cores), universe);
+    }
+
+    size_t no_cores() const
+    {
+        if(!bitvector_index)
+            return index.size();
+        size_t starts = 0;
+        for(const uint64_t word : list_starts)
+            starts += std::popcount(word);
+        return starts - 1 + table_cores.size();
+    }
+
+    void initialise_select()
+    {
+        list_starts_select = sux::bits::SimpleSelect<sux::util::AllocType::MALLOC>(list_starts.data(), list_starts.size() * 64, 3);
+    }
+
+    // the list of a core: [offset, end); in_tables / absent
+    Result find(const uint64_t core, uint64_t &offset, uint64_t &end) const
+    {
+        if(bitvector_index) {
+            uint64_t rank;
+            if(list_cores.contains(core, rank)) {
+                offset = list_starts_select.select(rank);
+                end = list_starts_select.select(rank + 1);
+                return Result::found;
+            }
+            return table_cores.contains(core) ? Result::in_tables : Result::absent;
+        }
+        const auto it = index.find(core);
+        if(it == index.end())
+            return Result::absent;
+        if(it->second.size == 0)
+            return Result::in_tables;
+        offset = it->second.offset;
+        end = offset + it->second.size;
+        return Result::found;
+    }
     // left: left flank and above it one bit per test of tests[0], right: right flank and the bits of tests[1]. the bit
     // is set if the shape is stored at this position (it lies within one sequence and is below the threshold)
+    // positions: the entries (position_entry.hpp) of the cores, forward: the core is canonical in the text
     bits::compact_vector left, right, positions;
 
     // sets the members derived from the shapes (not stored); false if the flanks are too long for compact_vector::access
@@ -149,11 +216,9 @@ struct CoreMap {
     Result query(const mask128_t &window, const mask128_t &window_rc, const uint64_t active, uint64_t &no_positions) const
     {
         const uint64_t core = pext128(window, core_mask), core_rc = pext128(window_rc, core_mask);
-        const auto it = index.find(std::min(core, core_rc));
-        if(it == index.end())
-            return Result::absent;
-        if(it->second.size == 0)
-            return Result::in_tables;
+        uint64_t offset, end;
+        if(const Result result = find(std::min(core, core_rc), offset, end); result != Result::found)
+            return result;
 
         const int o = core > core_rc;
         const mask128_t &canonical = o ? window_rc : window;
@@ -175,10 +240,9 @@ struct CoreMap {
         }
 
         uint64_t matches = 0;
-        const uint64_t end = uint64_t(it->second.offset) + it->second.size;
 #ifdef CORE_MAP_AVX512
-        const Unpack8 unpack_left(left, it->second.offset), unpack_right(right, it->second.offset);
-        for(uint64_t j = it->second.offset; j < end; j += 8) {
+        const Unpack8 unpack_left(left, offset), unpack_right(right, offset);
+        for(uint64_t j = offset; j < end; j += 8) {
             const uint64_t size = std::min<uint64_t>(8, end - j);
             const __mmask8 valid = 0xFF >> (8 - size);
             const __m512i l = unpack_left.load(j, size), r = unpack_right.load(j, size);
@@ -196,10 +260,10 @@ struct CoreMap {
                     return Result::found;
             }
             for(; any; any &= any - 1)
-                do_not_optimize(positions.access(j + std::countr_zero(any))); // position of the core, positions.push_back(...)
+                do_not_optimize(positions.access(j + std::countr_zero(any))); // entry of the core, positions.push_back(...)
         }
 #else
-        for(uint64_t j = it->second.offset; j < end; j++) {
+        for(uint64_t j = offset; j < end; j++) {
             const uint64_t l = left.access(j), r = right.access(j);
             uint64_t m = 0;
             for(int t = 0; t < n; t++)
@@ -207,7 +271,7 @@ struct CoreMap {
             if(m) {
                 if constexpr (first)
                     return Result::found;
-                do_not_optimize(positions.access(j)); // position of the core, positions.push_back(...)
+                do_not_optimize(positions.access(j)); // entry of the core, positions.push_back(...)
                 matches += m;
             }
         }
@@ -218,6 +282,9 @@ struct CoreMap {
     }
 
     size_t memory_bits() const {
-        return 8 * (index.capacity() * (sizeof(decltype(index)::value_type) + 1) + left.bytes() + right.bytes() + positions.bytes());
+        const size_t index_bits = bitvector_index
+            ? list_cores.bitCount() + list_starts.size() * 64 + list_starts_select.bitCount() + table_cores.capacity() * (sizeof(uint64_t) + 1) * 8
+            : index.capacity() * (sizeof(decltype(index)::value_type) + 1) * 8;
+        return index_bits + 8 * (left.bytes() + right.bytes() + positions.bytes());
     }
 };

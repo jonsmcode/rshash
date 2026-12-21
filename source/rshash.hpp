@@ -105,13 +105,23 @@ private:
     bits::compact_vector offsets1, offsets2, offsets3;
     std::vector<gtl::flat_hash_set<uint64_t>> hashsets;
     std::vector<FlatMap> hashmaps;
-    // last level with hash tables: the shapes are sorted, shapes [0, number_symmetric) are symmetric
+    // the shapes of the last level: the shapes at their placements (empty for k-mers), or with custom_ll_shapes the
+    // hash table shapes (--ht-shape, set_ht_shapes), each centred in the aligned window (centre_shape). a window whose
+    // kernel is frequent on all levels is looked up with them; they are stored for the text windows centred on the
+    // kernels of the frequent super-k-mers
+    std::vector<Shape64> ll_shapes;
+    bool custom_ll_shapes = false;
+    // query option (not stored): also look up the last level for the windows that are not found on the levels, not
+    // only for those whose kernel is frequent on all levels (set_ll_always)
+    bool ll_always = false;
+    // last level with hash tables: the last level shapes are sorted, ll_shapes [0, number_symmetric) are symmetric
     // (symmetric_placement) and have one table of canonical values each (canonical_sets/canonical_maps[i]), the
     // other shapes i a forward and a reverse table (hashsets/hashmaps[2(i - number_symmetric)] and the next one).
     // k-mers: one canonical table (canonical_sets/canonical_maps[0]). without hash tables number_symmetric = 0
     int number_symmetric = 0;
-    // shape i is shape shape_order[i] of the shapes given to the constructor
-    std::vector<uint32_t> shape_order;
+    // shape i is shape shape_order[i] of the shapes given to the constructor, ll_shapes[i] is hash table shape
+    // ht_shape_order[i] of set_ht_shapes
+    std::vector<uint32_t> shape_order, ht_shape_order;
     std::vector<gtl::flat_hash_set<uint64_t>> canonical_sets;
     std::vector<FlatMap> canonical_maps;
     // locate with shapes and hash tables: the cores (kernels) of the last level are stored with their positions and
@@ -120,10 +130,17 @@ private:
     // canonical_maps and hashmaps, which are only used by older indexes with core_lists.
     // core_limit 0: all shapes are stored in hash tables. build option, not stored
     uint64_t core_limit = 3000;
+    // build options, not stored: the shapes of the cores without lists in bitvectors (true) or in hash tables (FlatMap,
+    // canonical_maps/hashmaps; bitvector_tables is then false), and the index of core_map a bitvector (true) or a hash table
+    bool core_bitvectors = false;
+    bool core_bitvector_index = true;
     bool core_lists = false;
     bool bitvector_tables = false;
     CoreMap core_map;
     std::vector<BitvectorMap> canonical_bitvectors, bitvectors;
+    // last level with hash tables (also core_map and the bitvectors): the positions are stored as entries of sequence,
+    // position in the sequence and orientation (decode_entry). 0: older index, positions in the concatenated text
+    uint32_t position_bits = 0;
     // last level without hash tables: two rank structures per shape (forward, reverse),
     // the select bitvectors and offsets are only built for locate
     std::vector<sux::bits::EliasFano<sux::util::AllocType::MALLOC>> ri;
@@ -154,10 +171,12 @@ private:
     size_t get_frequent_skmers(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>> &, const std::vector<SkmerInfo> &, std::vector<SkmerInfo> &);
     // keep predicate of process_canonical_kmers/process_freq_kmers that accepts all k-mers/shapes (no threshold)
     struct KeepAll { bool operator()(uint64_t) const { return true; } };
+    // add function of process_freq_kmers for the values that are not needed
+    struct Skip { void operator()(uint64_t, uint32_t) const {} };
     template <typename Add, typename Keep>
     void process_canonical_kmers(Add&&, Keep&&, const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
     template <typename F>
-    void for_each_shape_window(F&&, const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Shape64 &);
+    void for_each_shape_window(F&&, const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Shape64 &, unsigned);
     template <typename AddForward, typename AddReverse, typename Keep>
     void process_freq_kmers(AddForward&&, AddReverse&&, Keep&&, const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Shape64 &);
     template <typename Add, typename Keep>
@@ -167,7 +186,7 @@ private:
     void last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
     using Counts = std::vector<gtl::flat_hash_map<uint64_t, uint16_t>>;
     bool stored_placement(uint64_t, int, bool, const Counts &, uint64_t &, mask128_t &);
-    std::vector<uint32_t> build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Counts &);
+    std::vector<uint32_t> build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Counts &, const EntryEncoder &, bool lookup_only = false);
     std::vector<KeyValue> core_shapes(const std::vector<uint32_t> &, int, bool, bool, const Counts &);
     template<int level>
     inline uint64_t find_minimiser(const uint64_t, const uint64_t, size_t &, size_t &);
@@ -240,6 +259,15 @@ private:
     template<int no_shapes, typename Window>
     inline void locate_query_words(const Window &, uint64_t *, uint64_t *, uint64_t &, uint64_t &);
 
+    // the placements of the last level shapes within the query (bit 2i forward, 2i+1 reverse of ll_shapes[i]) from
+    // the placements of a window (borders.active): hash table shape i is placement 2 * number_shapes + i, its
+    // forward and reverse placement are the same bases
+    inline uint64_t last_level_active(const uint64_t active) const {
+        if(!custom_ll_shapes)
+            return active;
+        const uint64_t bits = _pdep_u64(active >> (2 * number_shapes), 0x5555555555555555ULL);
+        return bits | (bits << 1);
+    }
     // the query words of the placements that are not active (bit s of active) are set to a value that cannot
     // match: (x & mask.hi) has no bit outside mask.hi, and mask.hi is not all ones as windows have < 64 bases
     template<int no_shapes>
@@ -314,6 +342,7 @@ public:
             this->shapes.shapes = std::move(sorted);
             number_symmetric = std::ranges::count_if(this->shapes.shapes, [&](const Shape64 &shape) { return symmetric_placement(this->shapes, shape); });
         }
+        ll_shapes = this->shapes.shapes;
     }
     uint8_t getk() { return window_size; }
     Shapes64 getshapes() { return shapes; }
@@ -333,6 +362,40 @@ public:
     void set_store_last_level(bool store) { store_last_level = store; }
     // see core_limit (before build)
     void set_core_limit(uint64_t limit) { core_limit = limit; }
+    // see core_bitvectors (before build)
+    void set_core_bitvectors(bool use_bitvectors) { core_bitvectors = use_bitvectors; }
+    void set_core_bitvector_index(bool use_bitvector) { core_bitvector_index = use_bitvector; }
+    // queries: also look up the last level (hash table shapes at the text windows with a frequent kernel) for every
+    // window that is not found on the levels, e.g. a window whose kernel has a mismatch. a window is then found if a
+    // shape matches at a text window whose kernel is infrequent on some level or a hash table shape matches at a text
+    // window whose kernel is frequent on all levels (these text windows are disjoint, so locate counts both)
+    void set_ll_always(bool always) { ll_always = always; }
+    // other shapes for the last level hash tables than the shapes (before build): each is centred in the aligned
+    // window of the shapes (k-mers: the k-mer), see centre_shape
+    void set_ht_shapes(const std::vector<uint64_t> &values) {
+        if(values.empty())
+            return;
+        if(!use_ht)
+            throw std::invalid_argument("hash table shapes need the hash tables on the last level");
+        if(threshold > 0)
+            throw std::invalid_argument("hash table shapes are not supported with a k-mer/shape threshold");
+        if(2 * number_shapes + values.size() > 64)
+            throw std::invalid_argument("too many hash table shapes");
+        std::vector<Shape64> centred;
+        for(const uint64_t v : values) {
+            centred.push_back(shape64_create(v));
+            centre_shape(centred.back(), window_size, k);
+        }
+        // the symmetric ones first (all of them are centred, so their forward and reverse placement are the same bases)
+        ht_shape_order.resize(values.size());
+        std::iota(ht_shape_order.begin(), ht_shape_order.end(), 0);
+        std::ranges::stable_partition(ht_shape_order, [&](const uint32_t i) { return centred[i].value == reverse_shape(centred[i].value); });
+        ll_shapes.clear();
+        for(const uint32_t i : ht_shape_order)
+            ll_shapes.push_back(centred[i]);
+        number_symmetric = std::ranges::count_if(ll_shapes, [](const Shape64 &shape) { return shape.value == reverse_shape(shape.value); });
+        custom_ll_shapes = true;
+    }
     uint64_t number_unitigs() { return endpoints.rank(endpoints.size()); }
     size_t unitig_size(uint64_t unitig_id) { return endpoints.select(unitig_id+1) - endpoints.select(unitig_id) - k + 1; }
     // const inline uint64_t access(const size_t);
@@ -362,12 +425,12 @@ public:
         uint64_t no_kmers4 = 0;
         size_t freq_space = 0;
         size_t freq_kmers = 0;
-        if(!store_last_level) {}
+        if(!store_last_level && !core_lists) {}
         else if(use_ht) {
             if(loc) {
                 if(core_lists) {
                     freq_space += core_map.memory_bits();
-                    freq_kmers += core_map.index.size();
+                    freq_kmers += core_map.no_cores();
                 }
                 for(const auto *maps : {&canonical_maps, &hashmaps})
                     for(const auto &map : *maps) {
@@ -381,6 +444,10 @@ public:
                     }
             }
             else {
+                if(core_lists) {
+                    freq_space += core_map.memory_bits();
+                    freq_kmers += core_map.no_cores();
+                }
                 for(const auto *sets : {&canonical_sets, &hashsets})
                     for(const auto &set : *sets) {
                         freq_space += set.capacity()*(sizeof(uint64_t) + 1)*8;

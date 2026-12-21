@@ -313,31 +313,24 @@ size_t RSHash::get_frequent_skmers(
 }
 
 
-// calls f(window, text position) for every shape window (of shape.length bases) of the frequent super-k-mers
+// calls f(window, text position) for the shape windows (of shape.length bases) of one placement around the cores of the
+// frequent super-k-mers: the window of the core at position c starts at c - shapes.overlap + dist, with dist =
+// shape.w_dist_right for the forward and shape.w_rev_dist_right for the reverse placement (see stored_placement).
+// only these windows are needed: a shape value contains the core of its placement, so the queries with the values of
+// other windows have a core with an infrequent minimiser and are answered on the levels
 template <typename F>
 void RSHash::for_each_shape_window(F&& f, const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& input,
-    const std::vector<SkmerInfo> &freq_skmers, const Shape64 &shape)
+    const std::vector<SkmerInfo> &freq_skmers, const Shape64 &shape, const unsigned dist)
 {
-    // a super-k-mer (of kernels) is extended by the overlap of the shape window on both sides: the kernel lies at the
-    // start of the run of a forward shape and at the end of the run of a reverse shape, which is shapes.overlap
-    // (>= shape.overlap + run - kernel) bases away from the shape ends. so the windows of neighbouring super-k-mers
-    // can overlap: every window (text position) is only processed once, the super-k-mers are sorted by text position
-    const size_t extension = shapes.overlap;
-    uint64_t next_pos = 0, last_start = 0;
+    const int64_t shift = static_cast<int64_t>(dist) - static_cast<int64_t>(shapes.overlap);
     for (const auto& skmer_info : freq_skmers) {
-        const uint64_t sequence_begin = endpoints.select(skmer_info.seq_id + 1);
-        size_t s = (skmer_info.start > extension) ? skmer_info.start - extension : 0;
-        const size_t e = std::min(skmer_info.end + extension, input[skmer_info.seq_id].size());
-        if(sequence_begin + s < last_start)
-            throw std::runtime_error("super-k-mers of the last level are not sorted");
-        last_start = sequence_begin + s;
-        s = std::max<uint64_t>(sequence_begin + s, next_pos) - sequence_begin;
-        if(s + shape.length > e)
+        // the first window and the end of the last one within the sequence
+        const int64_t length = input[skmer_info.seq_id].size();
+        const int64_t s = std::max<int64_t>(static_cast<int64_t>(skmer_info.start) + shift, 0);
+        const int64_t e = std::min<int64_t>(static_cast<int64_t>(skmer_info.end) - k + shift + shape.length, length);
+        if(s + static_cast<int64_t>(shape.length) > e)
             continue;
-        // text position of the current shape window
-        uint64_t pos = sequence_begin + s;
-        next_pos = sequence_begin + e - shape.length + 1;
-
+        uint64_t pos = endpoints.select(skmer_info.seq_id + 1) + s;
         auto skmer = input[skmer_info.seq_id] | std::views::drop(s) | std::views::take(e - s);
 
         for (auto&& kmer : skmer | rshash::views::kmer_view({.window_size = shape.length}))
@@ -346,56 +339,61 @@ void RSHash::for_each_shape_window(F&& f, const std::vector<seqan3::bitpacked_se
 }
 
 
+// the forward and reverse values of a shape around the frequent cores with their text positions. the placement of an
+// add function of type Skip is not processed
 template <typename AddForward, typename AddReverse, typename Keep>
 void RSHash::process_freq_kmers(AddForward&& addfwd, AddReverse&& addrev, Keep&& keep,
     const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& input,
     const std::vector<SkmerInfo> &freq_skmers, const Shape64 &shape)
 {
+    // the k-mer/shape threshold is applied to the shape values of both strands: the forward structure stores the shape
+    // of the window, the reverse structure (reversed shape) the shape of its reverse complement, which is found by
+    // the queries with this shape value
     constexpr bool filter = !std::is_same_v<std::decay_t<Keep>, KeepAll>;
-    for_each_shape_window([&](const auto &kmer, const uint64_t pos) {
-        const uint64_t shape_fwd = _pext_u64(kmer.value, shape.mask.lo) | (_pext_u64(kmer.value_hi, shape.mask.hi) << shape.lo_weight);
-        const uint64_t shape_rev = _pext_u64(kmer.value, shape.mask_rev.lo) | (_pext_u64(kmer.value_hi, shape.mask_rev.hi) << shape.rev_lo_weight);
-        if constexpr (filter) {
-            // the k-mer/shape threshold is applied to the shape values of both strands: the forward structure
-            // stores the shape of the window, the reverse structure (reversed shape) the shape of its reverse
-            // complement, which is found by the queries with this shape value
-            const uint64_t shape_of_rc = _pext_u64(kmer.value_rev, shape.mask.lo) | (_pext_u64(kmer.value_rev_hi, shape.mask.hi) << shape.lo_weight);
-            if(keep(shape_fwd))
-                addfwd(shape_fwd, pos);
-            if(keep(shape_of_rc))
-                addrev(shape_rev, pos);
-        }
-        else {
+    if constexpr (!std::is_same_v<std::decay_t<AddForward>, Skip>)
+        for_each_shape_window([&](const auto &kmer, const uint64_t pos) {
+            const uint64_t shape_fwd = _pext_u64(kmer.value, shape.mask.lo) | (_pext_u64(kmer.value_hi, shape.mask.hi) << shape.lo_weight);
+            if constexpr (filter) {
+                if(!keep(shape_fwd))
+                    return;
+            }
             addfwd(shape_fwd, pos);
+        }, input, freq_skmers, shape, shape.w_dist_right);
+    if constexpr (!std::is_same_v<std::decay_t<AddReverse>, Skip>)
+        for_each_shape_window([&](const auto &kmer, const uint64_t pos) {
+            const uint64_t shape_rev = _pext_u64(kmer.value, shape.mask_rev.lo) | (_pext_u64(kmer.value_hi, shape.mask_rev.hi) << shape.rev_lo_weight);
+            if constexpr (filter) {
+                const uint64_t shape_of_rc = _pext_u64(kmer.value_rev, shape.mask.lo) | (_pext_u64(kmer.value_rev_hi, shape.mask.hi) << shape.lo_weight);
+                if(!keep(shape_of_rc))
+                    return;
+            }
             addrev(shape_rev, pos);
-        }
-    }, input, freq_skmers, shape);
+        }, input, freq_skmers, shape, shape.w_rev_dist_right);
 }
 
 
 // symmetric shapes (see symmetric_placement): canonical values (minimum of the shape on the window and on its reverse
-// complement) with their text positions. the threshold of the canonical value is the one of both values (the counts
-// of a value and of its reverse complement are the same: forward plus reverse occurrences)
+// complement) with their text positions. the two placements differ if the core is not in the middle of the shape (a
+// shape with several longest runs), a window can then be added twice
 template <typename Add, typename Keep>
 void RSHash::process_canonical_shapes(Add&& add, Keep&& keep,
     const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& input,
     const std::vector<SkmerInfo> &freq_skmers, const Shape64 &shape)
 {
     constexpr bool filter = !std::is_same_v<std::decay_t<Keep>, KeepAll>;
-    for_each_shape_window([&](const auto &kmer, const uint64_t pos) {
-        const uint64_t shape_fwd = _pext_u64(kmer.value, shape.mask.lo) | (_pext_u64(kmer.value_hi, shape.mask.hi) << shape.lo_weight);
-        const uint64_t shape_of_rc = _pext_u64(kmer.value_rev, shape.mask.lo) | (_pext_u64(kmer.value_rev_hi, shape.mask.hi) << shape.lo_weight);
-        const uint64_t canonical = std::min(shape_fwd, shape_of_rc);
-        if constexpr (filter) {
-            if(!keep(canonical))
-                return;
-        }
-        // add can also take the orientation (whether the canonical value is the forward value)
-        if constexpr (std::is_invocable_v<Add&, uint64_t, uint32_t, bool>)
-            add(canonical, pos, shape_fwd <= shape_of_rc);
-        else
-            add(canonical, pos);
-    }, input, freq_skmers, shape);
+    for(const bool reverse : {false, true}) {
+        if(reverse && shape.w_rev_dist_right == shape.w_dist_right)
+            break;
+        for_each_shape_window([&](const auto &kmer, const uint64_t pos) {
+            const uint64_t shape_fwd = _pext_u64(kmer.value, shape.mask.lo) | (_pext_u64(kmer.value_hi, shape.mask.hi) << shape.lo_weight);
+            const uint64_t shape_of_rc = _pext_u64(kmer.value_rev, shape.mask.lo) | (_pext_u64(kmer.value_rev_hi, shape.mask.hi) << shape.lo_weight);
+            if constexpr (filter) {
+                if(!keep(reverse ? shape_of_rc : shape_fwd))
+                    return;
+            }
+            add(std::min(shape_fwd, shape_of_rc), pos);
+        }, input, freq_skmers, shape, reverse ? shape.w_rev_dist_right : shape.w_dist_right);
+    }
 }
 
 
@@ -418,11 +416,7 @@ void RSHash::process_canonical_kmers(Add&& add, Keep&& keep,
                     continue;
                 }
             }
-            // add can also take the orientation (whether the canonical k-mer is the forward k-mer)
-            if constexpr (std::is_invocable_v<Add&, uint64_t, uint32_t, bool>)
-                add(canonical_kmer, pos, kmer.value <= kmer.value_rev);
-            else
-                add(canonical_kmer, pos);
+            add(canonical_kmer, pos);
             ++pos;
         }
     }
@@ -480,7 +474,7 @@ static void for_each_chunk(const size_t n, const bool parallel, F &&f)
 bool RSHash::stored_placement(const uint64_t core_pos, const int i, const bool reverse, const Counts &counts,
     uint64_t &start, mask128_t &bases)
 {
-    const Shape64 &shape = shapes.shapes[i];
+    const Shape64 &shape = ll_shapes[i];
     uint64_t sequence_begin, sequence_end;
     check_overlap(core_pos, sequence_begin, sequence_end, 1);
     start = core_pos - shapes.overlap + (reverse ? shape.w_rev_dist_right : shape.w_dist_right);
@@ -498,9 +492,11 @@ bool RSHash::stored_placement(const uint64_t core_pos, const int i, const bool r
 
 
 // fills core_map with the cores of the frequent super-k-mers, returns the positions of the cores that are only marked
-// there and whose shapes have to be stored in the tables (see CoreMap)
+// there and whose shapes have to be stored in the tables (see CoreMap). lookup_only (index without locate): a list holds
+// the distinct flanks of the stored positions of its core with the union of their test bits and no entries, and a core
+// is in the tables if it has more than core_limit distinct flanks
 std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& input,
-    const std::vector<SkmerInfo> &freq_skmers, const Counts &counts)
+    const std::vector<SkmerInfo> &freq_skmers, const Counts &counts, const EntryEncoder &encoder, const bool lookup_only)
 {
     std::vector<KeyValue> cores;
     for(const auto &skmer_info : freq_skmers) {
@@ -511,8 +507,8 @@ std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
     }
     sort_unique(cores);
 
-    // the flanks and the bits of the tests of every position
-    struct Flanks { uint64_t left, right; };
+    // the flanks and the bits of the tests of every position, and its entry
+    struct Flanks { uint64_t left, right, entry; };
     std::vector<Flanks> flanks(cores.size());
     for_each_chunk(cores.size(), parallel_last_level, [&](const size_t begin, const size_t end) {
         for(size_t j = begin; j < end; j++) {
@@ -529,7 +525,7 @@ std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
                 for(const bool reverse : {false, true})
                     stored[2*i + reverse] = stored_placement(pos, i, reverse, counts, start, bases);
 
-            Flanks f{pext128(window, core_map.left_mask), pext128(window, core_map.right_mask)};
+            Flanks f{pext128(window, core_map.left_mask), pext128(window, core_map.right_mask), encoder(pos, orientation == 0)};
             for(int o = 0; o < 2; o++) {
                 for(int t = 0; t < core_map.no_tests[o]; t++) {
                     const CoreMap::Test &test = core_map.tests[o][t];
@@ -557,6 +553,72 @@ std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
                 f(core, begin, end, stored, stored > core_limit || core == crc(core, k));
         }
     };
+    if(lookup_only) {
+        // a query only asks whether a placement matches: the positions with the same flank bases are merged (the
+        // test bits are or-ed: a test of the merged entry holds if it holds at one of the positions)
+        const uint64_t left_bases = (uint64_t{1} << core_map.left_width) - 1, right_bases = (uint64_t{1} << core_map.right_width) - 1;
+        auto bases = [&](const std::pair<uint64_t, uint64_t> &f) { return std::pair{f.first & left_bases, f.second & right_bases}; };
+        std::vector<std::pair<uint64_t, uint64_t>> list, merged;
+        std::vector<uint64_t> list_cores, list_starts;
+        std::vector<uint32_t> table_positions;
+        size_t no_cores = 0, no_table_cores = 0, no_list_positions = 0;
+        for(size_t begin = 0, end = 0; begin < cores.size(); begin = end) {
+            const uint64_t core = cores[begin].key;
+            list.clear();
+            for(end = begin; end < cores.size() && cores[end].key == core; end++)
+                if(is_stored(end))
+                    list.emplace_back(flanks[end].left, flanks[end].right);
+            if(list.empty())
+                continue;
+            std::ranges::sort(list, [&](const auto &a, const auto &b) { return bases(a) < bases(b); });
+            const size_t start = merged.size();
+            for(const auto &f : list) {
+                if(merged.size() > start && bases(merged.back()) == bases(f)) {
+                    merged.back().first |= f.first;
+                    merged.back().second |= f.second;
+                }
+                else
+                    merged.push_back(f);
+            }
+            no_cores++;
+            if(merged.size() - start > core_limit || core == crc(core, k)) {
+                merged.resize(start);
+                no_table_cores++;
+                for(size_t j = begin; j < end; j++)
+                    if(is_stored(j))
+                        table_positions.push_back(cores[j].value);
+                if(core_bitvector_index)
+                    core_map.table_cores.insert(core);
+                else
+                    core_map.index.emplace(core, CoreMap::Entry{.offset = static_cast<uint32_t>(start), .size = 0});
+                continue;
+            }
+            no_list_positions += list.size();
+            if(core_bitvector_index) {
+                list_cores.push_back(core);
+                list_starts.push_back(start);
+            }
+            else
+                core_map.index.emplace(core, CoreMap::Entry{.offset = static_cast<uint32_t>(start), .size = static_cast<uint32_t>(merged.size() - start)});
+        }
+        bits::compact_vector::builder left(merged.size(), core_map.left_width + core_map.no_tests[0]);
+        bits::compact_vector::builder right(merged.size(), core_map.right_width + core_map.no_tests[1]);
+        for(const auto &[l, r] : merged) {
+            left.push_back(l);
+            right.push_back(r);
+        }
+        if(core_bitvector_index) {
+            list_starts.push_back(merged.size());
+            core_map.build_bitvector_index(std::move(list_cores), list_starts);
+        }
+        left.build(core_map.left);
+        right.build(core_map.right);
+        bits::compact_vector::builder positions(0, 1);
+        positions.build(core_map.positions);
+        std::cout << "cores: " << no_cores << ", " << merged.size() << " distinct flanks of " << no_list_positions << " positions in lists, "
+                  << no_table_cores << " cores with " << table_positions.size() << " positions in tables (lookup only)\n";
+        return table_positions;
+    }
     size_t no_cores = 0, no_positions = 0, no_table_cores = 0;
     for_each_core([&](uint64_t, size_t, size_t, const size_t stored, const bool in_tables) {
         no_cores++;
@@ -565,13 +627,23 @@ std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
     });
 
     std::vector<uint32_t> table_positions;
-    core_map.index.reserve(no_cores);
+    // the bitvector index: the cores with lists and the starts of their lists
+    std::vector<uint64_t> list_cores, list_starts;
+    if(!core_bitvector_index)
+        core_map.index.reserve(no_cores);
     bits::compact_vector::builder left(no_positions, core_map.left_width + core_map.no_tests[0]);
     bits::compact_vector::builder right(no_positions, core_map.right_width + core_map.no_tests[1]);
-    bits::compact_vector::builder positions(no_positions, std::bit_width(endpoints.size()));
+    bits::compact_vector::builder positions(no_positions, encoder.width);
     uint32_t offset = 0;
     for_each_core([&](const uint64_t core, const size_t begin, const size_t end, const size_t stored, const bool in_tables) {
-        core_map.index.emplace(core, CoreMap::Entry{.offset = offset, .size = in_tables ? 0 : static_cast<uint32_t>(stored)});
+        if(!core_bitvector_index)
+            core_map.index.emplace(core, CoreMap::Entry{.offset = offset, .size = in_tables ? 0 : static_cast<uint32_t>(stored)});
+        else if(in_tables)
+            core_map.table_cores.insert(core);
+        else {
+            list_cores.push_back(core);
+            list_starts.push_back(offset);
+        }
         for(size_t j = begin; j < end; j++) {
             if(!is_stored(j))
                 continue;
@@ -581,10 +653,14 @@ std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
             }
             left.push_back(flanks[j].left);
             right.push_back(flanks[j].right);
-            positions.push_back(cores[j].value);
+            positions.push_back(flanks[j].entry);
             offset++;
         }
     });
+    if(core_bitvector_index) {
+        list_starts.push_back(offset);
+        core_map.build_bitvector_index(std::move(list_cores), list_starts);
+    }
     left.build(core_map.left);
     right.build(core_map.right);
     positions.build(core_map.positions);
@@ -600,7 +676,7 @@ std::vector<uint32_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
 std::vector<KeyValue> RSHash::core_shapes(const std::vector<uint32_t> &core_positions, const int i, const bool reverse,
     const bool canonical, const Counts &counts)
 {
-    const Shape64 &shape = shapes.shapes[i];
+    const Shape64 &shape = ll_shapes[i];
     std::vector<KeyValue> pairs;
     uint64_t start;
     mask128_t bases;
@@ -624,17 +700,22 @@ std::vector<KeyValue> RSHash::core_shapes(const std::vector<uint32_t> &core_posi
 void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& input,
     const std::vector<SkmerInfo> &freq_skmers)
 {
-    if(!store_last_level)
+    // without a last level (--no-last-level) only the core lists are kept if there are any (locate with shapes and hash
+    // tables, see core_lists): the shapes of the cores in the tables are dropped
+    const bool lists_only = !store_last_level;
+    if(lists_only && !(use_ht && core_limit > 0 && number_shapes > 0 && !custom_ll_shapes))
         return;
 
     // shapes: a forward and a reverse structure per shape (with hash tables one canonical structure per symmetric
     // shape, see number_symmetric), k-mers: one structure of the canonical k-mers
-    const int no_shapes = std::max(number_shapes, 1);
+    // the last level shapes (ll_shapes: the shapes or the hash table shapes, none for k-mers)
+    const int no_ll_shapes = ll_shapes.size();
+    const int no_shapes = std::max(no_ll_shapes, 1);
 
     // calls add/add_rc for the (forward/reverse) values of shape i (the canonical k-mers) that keep accepts
     auto process_filtered = [&](const int i, auto &&add, auto &&add_rc, auto &&keep) {
-        if(number_shapes > 0)
-            process_freq_kmers(add, add_rc, keep, input, freq_skmers, shapes.shapes[i]);
+        if(no_ll_shapes > 0)
+            process_freq_kmers(add, add_rc, keep, input, freq_skmers, ll_shapes[i]);
         else
             process_canonical_kmers(add, keep, input, freq_skmers);
     };
@@ -668,7 +749,7 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
             size_t frequent = 0;
             for(const auto &[value, c] : counts[i])
                 frequent += (c >= threshold);
-            std::cout << (number_shapes > 0 ? "shape " + std::to_string(shape_order[i]) + ": " : "") << frequent << " of " << counts[i].size()
+            std::cout << (no_ll_shapes > 0 ? "shape " + std::to_string(shape_order[i]) + ": " : "") << frequent << " of " << counts[i].size()
                       << " distinct last level k-mers/shapes with frequency >= " << threshold << " are not stored\n";
         }
     }
@@ -693,31 +774,31 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
     // structures (the k-mers or the symmetric shapes), then the forward and reverse structure of each other shape
     enum class Kind { forward, reverse, canonical };
     std::vector<std::pair<int, Kind>> structures;
-    if(number_shapes == 0)
+    if(no_ll_shapes == 0)
         structures.emplace_back(0, Kind::canonical);
     for(int i = 0; i < number_symmetric; i++)
         structures.emplace_back(i, Kind::canonical);
-    for(int i = number_symmetric; i < number_shapes; i++) {
+    for(int i = number_symmetric; i < no_ll_shapes; i++) {
         structures.emplace_back(i, Kind::forward);
         structures.emplace_back(i, Kind::reverse);
     }
     const size_t no_structures = structures.size();
-    const size_t no_canonical = (number_shapes == 0) ? 1 : number_symmetric;
+    const size_t no_canonical = (no_ll_shapes == 0) ? 1 : number_symmetric;
 
-    // calls add(key, position[, forward]) for the values of structure j: the forward or reverse values of a shape,
+    // calls add(key, position) for the values of structure j: the forward or reverse values of a shape,
     // the canonical values of a symmetric shape or the canonical k-mers
     auto process_structure = [&](const size_t j, auto &&add) {
         const int i = structures[j].first;
         const Kind kind = structures[j].second;
-        auto skip = [](uint64_t, uint32_t, bool = true) {};
+        const Skip skip;
         if(kind == Kind::forward)
             process(i, add, skip);
         else if(kind == Kind::reverse)
             process(i, skip, add);
-        else if(number_shapes == 0)
+        else if(no_ll_shapes == 0)
             process(i, add, skip);
         else
-            with_keep(i, [&](auto &&keep) { process_canonical_shapes(add, keep, input, freq_skmers, shapes.shapes[i]); });
+            with_keep(i, [&](auto &&keep) { process_canonical_shapes(add, keep, input, freq_skmers, ll_shapes[i]); });
     };
 
     // with locate: the (key, position) pairs of structure j are collected and sorted instead of hashed one by one
@@ -744,65 +825,79 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
     if(use_ht) {
         if(loc) {
             std::vector<FlatMap> maps(no_structures);
-#ifdef FLATMAP_ENCODED
-            // positional information as in the u2o table of piscem-style rshash (encode_entry of ContigTable):
-            // (sequence id << (ref_len_bits + 1)) | (position in sequence << 1) | forward, with
-            // ref_len_bits = ceil(log2(max sequence length + 1)) and ceil(log2(no sequences + 1)) bits for the id
-            uint64_t max_len = 0;
+            std::vector<uint64_t> starts{32}; // after the padding
             for(const auto &record : input)
-                max_len = std::max<uint64_t>(max_len, record.size());
-            const uint64_t ref_len_bits = std::bit_width(max_len);
-            const uint64_t ref_id_bits = std::bit_width(input.size());
-            const uint64_t width = ref_len_bits + ref_id_bits + 1;
-            if(width > 57) // compact_vector::access() reads at most 57 bits
-                throw std::runtime_error("encoded positions need more than 57 bits");
-            // canonical k-mers/shapes: the orientation is carried in the lowest bit of the (shifted) key until encoding
-            for(const auto &[i, kind] : structures)
-                if(kind == Kind::canonical && 2 * (number_shapes == 0 ? window_size : shapes.shapes[i].weight) > 63)
-                    throw std::runtime_error("encoded positions need k <= 31 (shapes: weight <= 31 for symmetric shapes)");
-            std::cout << "encoded positions: " << ref_id_bits << " + " << ref_len_bits << " + 1 = " << width << " bits\n";
+                starts.push_back(starts.back() + record.size());
+            const EntryEncoder encoder(std::move(starts));
+            position_bits = encoder.position_bits;
+            std::cout << "last level entries: " << encoder.width << " bits\n";
 
-            for_each_structure([&](const size_t j) {
-                const int key_shift = (structures[j].second == Kind::canonical) ? 1 : 0;
-                std::vector<KeyValue> pairs;
-                process_structure(j, [&](uint64_t key, uint32_t pos, bool fw = true) {
-                    pairs.push_back({key_shift ? (key << 1 | fw) : key, pos});
-                });
-                sort_unique(pairs);
-                // shapes: the forward and reverse structures
-                const bool structure_fw = (structures[j].second == Kind::forward);
-                maps[j] = FlatMap::from_sorted_encoded(pairs, width, key_shift, ref_len_bits, [&](const KeyValue &p) {
-                    const bool fw = key_shift ? (p.key & 1) : structure_fw;
-                    // sequence i starts at text position endpoints.select(i + 1) (after the padding at 0)
-                    const uint64_t seq_id = endpoints.rank(uint64_t(p.value) + 1) - 2;
-                    const uint64_t seq_pos = p.value - endpoints.select(seq_id + 1);
-                    return (seq_id << (ref_len_bits + 1)) | (seq_pos << 1) | uint64_t(fw);
-                });
-            });
-#else
-            core_lists = core_limit > 0 && number_shapes > 0 && core_map.initialise(shapes);
+            // the entries of structure j. canonical values: the orientation is whether the value is the one in the text
+            auto encode = [&](const size_t j) {
+                return [&, i = structures[j].first, kind = structures[j].second](const KeyValue &p) {
+                    bool forward = kind == Kind::forward;
+                    if(kind == Kind::canonical)
+                        forward = pext128(access(p.value), no_ll_shapes > 0 ? ll_shapes[i].mask : compute_mask128(2 * window_size)) == p.key;
+                    return encoder(p.value, forward);
+                };
+            };
+
+            core_lists = core_limit > 0 && number_shapes > 0 && !custom_ll_shapes && core_map.initialise(shapes);
+            if(lists_only && !core_lists)
+                return;
+            if(lists_only) {
+                build_core_map(input, freq_skmers, counts, encoder);
+                bitvector_tables = false;
+                return;
+            }
             if(core_lists) {
-                const std::vector<uint32_t> core_positions = build_core_map(input, freq_skmers, counts);
-                bitvector_tables = true;
-                canonical_bitvectors.resize(no_canonical);
-                bitvectors.resize(no_structures - no_canonical);
+                const std::vector<uint32_t> core_positions = build_core_map(input, freq_skmers, counts, encoder);
+                bitvector_tables = core_bitvectors;
+                if(!core_bitvectors)
+                    for_each_structure([&](const size_t j) {
+                        const auto [i, kind] = structures[j];
+                        maps[j] = FlatMap::from_sorted(core_shapes(core_positions, i, kind == Kind::reverse, kind == Kind::canonical, counts),
+                            encoder.width, encode(j));
+                    });
+                canonical_bitvectors.resize(bitvector_tables ? no_canonical : 0);
+                bitvectors.resize(bitvector_tables ? no_structures - no_canonical : 0);
                 for_each_structure([&](const size_t j) {
+                    if(!bitvector_tables)
+                        return;
                     const auto [i, kind] = structures[j];
                     (j < no_canonical ? canonical_bitvectors[j] : bitvectors[j - no_canonical]) =
-                        BitvectorMap::from_sorted(core_shapes(core_positions, i, kind == Kind::reverse, kind == Kind::canonical, counts));
+                        BitvectorMap::from_sorted(core_shapes(core_positions, i, kind == Kind::reverse, kind == Kind::canonical, counts),
+                            encoder.width, encode(j));
                 });
             }
             else
-                for_each_structure([&](const size_t j) { maps[j] = FlatMap::from_sorted(collect_sorted(j)); });
-#endif
+                for_each_structure([&](const size_t j) { maps[j] = FlatMap::from_sorted(collect_sorted(j), encoder.width, encode(j)); });
             for(size_t j = 0; j < no_structures && !bitvector_tables; j++)
                 (j < no_canonical ? canonical_maps : hashmaps).push_back(std::move(maps[j]));
         }
         else {
             std::vector<gtl::flat_hash_set<uint64_t>> sets(no_structures);
-            for_each_structure([&](const size_t j) {
-                process_structure(j, [&set = sets[j]](uint64_t key, uint32_t) { set.insert(key); });
-            });
+            // lookup only: the cores in lists without entries (see build_core_map), the shapes of the other cores in the sets
+            core_lists = core_limit > 0 && number_shapes > 0 && !custom_ll_shapes && core_map.initialise(shapes);
+            if(lists_only && !core_lists)
+                return;
+            if(core_lists) {
+                std::vector<uint64_t> starts{32}; // after the padding
+                for(const auto &record : input)
+                    starts.push_back(starts.back() + record.size());
+                const std::vector<uint32_t> core_positions = build_core_map(input, freq_skmers, counts, EntryEncoder(std::move(starts)), true);
+                if(lists_only)
+                    return;
+                for_each_structure([&](const size_t j) {
+                    const auto [i, kind] = structures[j];
+                    for(const KeyValue &p : core_shapes(core_positions, i, kind == Kind::reverse, kind == Kind::canonical, counts))
+                        sets[j].insert(p.key);
+                });
+            }
+            else
+                for_each_structure([&](const size_t j) {
+                    process_structure(j, [&set = sets[j]](uint64_t key, uint32_t) { set.insert(key); });
+                });
             for(size_t j = 0; j < no_structures; j++)
                 (j < no_canonical ? canonical_sets : hashsets).push_back(std::move(sets[j]));
         }
@@ -827,7 +922,7 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
                            [&](uint64_t key, uint32_t) {set_rc.insert(key);});
 
                 for(auto *s : {&set, &set_rc}) {
-                    if(s == &set_rc && number_shapes == 0)
+                    if(s == &set_rc && no_ll_shapes == 0)
                         break;
                     std::vector<uint64_t> keys(s->begin(), s->end());
                     s->clear();

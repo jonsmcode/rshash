@@ -39,9 +39,13 @@ struct cmd_arguments {
     bool ht{false};
     bool no_last_level{false};
     bool first{false};
+    bool ll_always{false};
     bool threads{true};
     uint64_t core_limit{3000};
+    bool core_bitvectors{false};
+    bool core_hash_index{false};
     std::vector<uint64_t> shape{std::numeric_limits<uint64_t>::max()};
+    std::vector<uint64_t> ht_shape{};
 };
 
 void initialise_argument_parser(sharg::parser &parser, cmd_arguments &args)
@@ -61,11 +65,15 @@ void initialise_argument_parser(sharg::parser &parser, cmd_arguments &args)
     parser.add_option(args.t, sharg::config{.short_id = 't', .long_id = "threshold", .description = "locate only (needs --loc, the index does not support lookup): only store and locate the k-mers/shapes that occur less than t times in the text (on both strands); 0: all. the minimiser lengths m1..m<level> have to be odd; minimisers occurring >= t times are passed on to the next level, so t > t_i keeps level i unchanged"});
     parser.add_flag(args.loc, sharg::config{.long_id = "loc", .description = "enable locate"});
     parser.add_flag(args.ht, sharg::config{.long_id = "ht", .description = "do not use hashtable on last level"});
-    parser.add_flag(args.no_last_level, sharg::config{.long_id = "no-last-level", .description = "do not store the k-mers/shapes with frequent minimisers on all levels (no last level, not exact)"});
+    parser.add_flag(args.no_last_level, sharg::config{.long_id = "no-last-level", .description = "do not store the k-mers/shapes with frequent minimisers on all levels (no last level, not exact). locate with shapes and core lists (--core-limit > 0): only the core lists are kept, the shapes of the cores in the tables are dropped"});
+    parser.add_flag(args.ll_always, sharg::config{.long_id = "ll-always", .description = "lookup/locate/bench: also look up the last level (hash table shapes) for the windows that are not found on the levels, not only for those whose kernel is frequent on all levels. a window is found if a shape matches at a text window with an infrequent kernel or a hash table shape at a text window with a frequent kernel"});
     parser.add_flag(args.first, sharg::config{.long_id = "first", .description = "lookup: stop the search in a query at its first found k-mer/shape"});
     parser.add_option(args.threads, sharg::config{.long_id = "threads", .description = "build the last level with one thread per structure (2 per shape)"});
-    parser.add_option(args.core_limit, sharg::config{.long_id = "core-limit", .description = "build with --loc and shapes: the cores (the part all shapes share) with frequent minimisers on all levels are stored with lists of their positions if they occur at most this often, the shapes of the other cores in bitvectors (larger, but no list has to be scanned). 0: all shapes in hash tables"});
+    parser.add_option(args.core_limit, sharg::config{.long_id = "core-limit", .description = "build with shapes: the cores (the part all shapes share) with frequent minimisers on all levels are stored with lists of their positions (without --loc: of their distinct flanks) if the list has at most this many entries, the shapes of the other cores in hash tables, or with --core-bitvectors in bitvectors (larger, but no list has to be scanned). 0: all shapes in hash tables"});
+    parser.add_flag(args.core_bitvectors, sharg::config{.long_id = "core-bitvectors", .description = "build with --loc and shapes: the shapes of the cores without lists (see --core-limit) in bitvectors instead of hash tables (smaller, slower; as in dadafb0)"});
+    parser.add_flag(args.core_hash_index, sharg::config{.long_id = "core-hash-index", .description = "build with --loc and shapes: find the lists of the cores with a hash table instead of a bitvector (as in dadafb0)"});
     parser.add_option(args.shape, sharg::config{.long_id = "shape", .description = "shape value. multiple values can be given."});
+    parser.add_option(args.ht_shape, sharg::config{.long_id = "ht-shape", .description = "build: shape value for the hash tables of the last level instead of the shapes (k-mers) of the levels, multiple values can be given. a window whose kernel is frequent on all levels is looked up with these shapes, each centred in the window: a length between the kernel length and the window length (k for k-mers) that differs from the window length by an even number. symmetric shapes have one hash table, the others two. not with --ht or -t"});
 }
 
 int check_arguments(sharg::parser &parser, cmd_arguments &args) {
@@ -147,9 +155,18 @@ int main(int argc, char** argv)
             const Shapes64 shapes = shape64_create(args.shape);
             index = RSHash(shapes, args.level, args.m1, args.m2, args.m3, args.t1, args.t2, args.t3, args.t, args.loc, !args.ht);
         }
+        try {
+            index.set_ht_shapes(args.ht_shape);
+        }
+        catch (std::invalid_argument const &e) {
+            std::cerr << "[ERROR] " << e.what() << '\n';
+            return -1;
+        }
         index.set_parallel_last_level(args.threads);
         index.set_store_last_level(!args.no_last_level);
         index.set_core_limit(args.core_limit);
+        index.set_core_bitvectors(args.core_bitvectors);
+        index.set_core_bitvector_index(!args.core_hash_index);
         index.build(text);
         index.save(args.d);
     }
@@ -166,6 +183,7 @@ int main(int argc, char** argv)
         std::chrono::nanoseconds elapsed;
         RSHash index = RSHash();
         index.load(args.d);
+        index.set_ll_always(args.ll_always);
         if(!index.has_lookup()) {
             std::cerr << "index built with the k-mer/shape threshold -t " << index.get_threshold() << " only supports locate\n";
             return -1;
@@ -213,6 +231,7 @@ int main(int argc, char** argv)
         std::cout << "loading dict...\n";
         RSHash index = RSHash();
         index.load(args.d);
+        index.set_ll_always(args.ll_always);
 
         if(!index.has_locate()) {
             std::cerr << "index does not support locate\n";
@@ -255,6 +274,7 @@ int main(int argc, char** argv)
 
         RSHash index = RSHash();
         index.load(args.d);
+        index.set_ll_always(args.ll_always);
 
         double error = 0.0;
         std::vector<double> times;

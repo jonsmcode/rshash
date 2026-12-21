@@ -357,8 +357,16 @@ int main(int argc, char **argv)
         for (const bool loc : {false, true})
         for (const uint64_t t : thresholds)
         // shapes with hash tables and locate: all cores in lists (but the palindromic ones), some, none (RSHash::core_limit)
-        for (const uint64_t core_limit : {1000000, 5, 0}) {
-            if (core_limit != 0 && !(use_shapes && ht && loc))
+        for (const uint64_t core_limit : {1000000, 5, 0})
+        // the structures of the core lists: 0: bitvector index, hash tables (default); 1: hash index, bitvectors (dadafb0);
+        // 2: bitvector index, bitvectors
+        for (const int core_variant : {0, 1, 2}) {
+            // without locate: the lists without entries, the other cores in hash sets (no bitvectors: variant 2 is 0)
+            if (core_limit != 0 && !(use_shapes && ht))
+                continue;
+            if (core_variant == 2 && !loc)
+                continue;
+            if (core_variant != 0 && core_limit == 0)
                 continue;
             // the threshold is only supported for locate (rshash build -t needs --loc)
             if (t > 0 && !loc)
@@ -368,7 +376,7 @@ int main(int argc, char **argv)
                 continue;
             ref.t = t;
             std::ostringstream label;
-            label << config.name << " level=" << int(level) << " ht=" << ht << " loc=" << loc << " t=" << t << " core-limit=" << core_limit;
+            label << config.name << " level=" << int(level) << " ht=" << ht << " loc=" << loc << " t=" << t << " core-limit=" << core_limit << (core_variant == 1 ? " hash-index,bitvectors" : core_variant == 2 ? " bitvectors" : "");
 
             // a threshold needs minimisers of odd length on all levels: the build has to reject the others
             const uint8_t ms[] = {config.m1, config.m2, config.m3};
@@ -384,6 +392,8 @@ int main(int argc, char **argv)
                     ? RSHash(shapes, level, config.m1, config.m2, config.m3, config.t1, config.t2, config.t3, t, loc, ht)
                     : RSHash(config.k, level, config.m1, config.m2, config.m3, config.t1, config.t2, config.t3, t, loc, ht);
                 index.set_core_limit(core_limit);
+                index.set_core_bitvectors(core_variant != 0);
+                index.set_core_bitvector_index(core_variant != 1);
                 try {
                     index.build(text);
                     index.save(index_file);

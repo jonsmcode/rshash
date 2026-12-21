@@ -51,3 +51,8 @@ target_link_libraries(test_threshold PRIVATE seqan3::seqan3 sharg::sharg gtl)
 add_executable (datasets_random datasets.cpp)
 target_compile_options(datasets_random PRIVATE -O3 -march=native -Wno-interference-size)
 target_link_libraries(datasets_random PRIVATE seqan3::seqan3)
+
+# read sensitivity of shape sets without a common window (e.g. shapes without a long run, which rshash cannot index)
+add_executable (shapereads shapereads.cpp)
+target_compile_options(shapereads PRIVATE -O3 -march=native -Wno-interference-size)
+target_link_libraries(shapereads PRIVATE seqan3::seqan3 sharg::sharg gtl)

@@ -3,7 +3,7 @@
 // the query is checked, independent of the aligned windows and query padding of rshash and hashtable.cpp.
 // added to b273cea: the reverse structures (shape mirrored, text forward) and their lookup with the reverse
 // complement of the query, one structure per shape and orientation, locate (number of text occurrences) and no
-// early exit after the first shape that is found.
+// early exit after the first shape that is found. symmetric shapes: one structure of canonical keys per shape.
 #include <sharg/all.hpp>
 #include <seqan3/io/sequence_file/all.hpp>
 #include <seqan3/alphabet/container/bitpacked_sequence.hpp>
@@ -73,18 +73,38 @@ int main(int argc, char** argv)
     const bool use_shapes = args.shapes[0] != std::numeric_limits<uint64_t>::max();
 
     // number of text occurrences per key: forward (2i) and reverse (2i+1) structure of shape i, for k-mers one
-    // structure of the canonical k-mers
+    // structure of the canonical k-mers. symmetric shapes (value == reverse_shape(value)): the forward and the reverse
+    // structure of a shape contain the same keys, so like k-mers one structure of canonical keys per shape (min of the
+    // shape value on the forward and on the reverse strand)
     std::vector<gtl::flat_hash_map<uint64_t, uint64_t>> hts(1);
 
-    Shapes64 shapes;
+    // every shape on its own (no aligned window of all shapes, so any shape of length <= 64)
+    std::vector<Shape64> shapes;
+    bool canonical_shapes = false;
     if(use_shapes) {
-        shapes = shape64_create(args.shapes);
-        hts.resize(2*shapes.shapes.size());
+        for(const uint64_t v : args.shapes)
+            shapes.push_back(shape64_create(v));
+        canonical_shapes = std::ranges::all_of(args.shapes, [](const uint64_t v) { return v == reverse_shape(v); });
+        hts.resize(canonical_shapes ? shapes.size() : 2*shapes.size());
+        if(canonical_shapes)
+            std::cout << "symmetric shapes: one canonical structure per shape\n";
     }
+    // canonical key of a symmetric shape in a window of its length
+    auto canonical_key = [](const rshash::kmerview_result &window, const Shape64 &shape) {
+        const uint64_t fwd = _pext_u64(window.value, shape.mask.lo) | (_pext_u64(window.value_hi, shape.mask.hi) << shape.lo_weight);
+        const uint64_t rev = _pext_u64(window.value_rev, shape.mask.lo) | (_pext_u64(window.value_rev_hi, shape.mask.hi) << shape.lo_weight);
+        return std::min(fwd, rev);
+    };
 
-    if(use_shapes) {
-        for(size_t i = 0; i < shapes.shapes.size(); ++i) {
-            const Shape64 shape = shapes.shapes[i];
+    if(canonical_shapes) {
+        for(size_t i = 0; i < shapes.size(); ++i)
+            for(auto & sequence : text)
+                for(auto && window : sequence | rshash::views::kmer_view({.window_size = shapes[i].length}))
+                    hts[i][canonical_key(window, shapes[i])]++;
+    }
+    else if(use_shapes) {
+        for(size_t i = 0; i < shapes.size(); ++i) {
+            const Shape64 shape = shapes[i];
                 for(auto & sequence : text) {
                     for(auto && window : sequence | rshash::views::kmer_view({.window_size = shape.length})) {
                         const uint64_t kmer_fwd = _pext_u64(window.value, shape.mask.lo) | (_pext_u64(window.value_hi, shape.mask.hi) << shape.lo_weight);
@@ -120,11 +140,26 @@ int main(int argc, char** argv)
     uint64_t found_positions = 0;
     uint64_t found_queries = 0;
 
-    if (use_shapes) {
+    if (canonical_shapes) {
         for (auto& query : queries) {
             bool found = false;
-            for(size_t i = 0; i < shapes.shapes.size(); i++) {
-                const Shape64 shape = shapes.shapes[i];
+            for(const Shape64 &shape : shapes) {
+                for (auto&& window : query | rshash::views::kmer_view({.window_size = shape.length})) {
+                    const uint64_t n = occurrences(hts[&shape - shapes.data()], canonical_key(window, shape));
+                    found_positions += n;
+                    found_kmers += n > 0;
+                    found |= n > 0;
+                    kmers++;
+                }
+            }
+            found_queries += found;
+        }
+    }
+    else if (use_shapes) {
+        for (auto& query : queries) {
+            bool found = false;
+            for(size_t i = 0; i < shapes.size(); i++) {
+                const Shape64 shape = shapes[i];
                 for (auto&& window : query | rshash::views::kmer_view({.window_size = shape.length})) {
                     // forward: the shape on the query, reverse: the mirrored shape on its reverse complement
                     const uint64_t kmer_fwd = _pext_u64(window.value, shape.mask.lo) | (_pext_u64(window.value_hi, shape.mask.hi) << shape.lo_weight);

@@ -18,7 +18,7 @@ struct cmd_arguments {
     std::filesystem::path o{};
     uint8_t k{31};
     std::vector<uint64_t> shapes{std::numeric_limits<uint64_t>::max()};
-    uint64_t t{0};
+    std::vector<uint64_t> t{};
     bool locate{false};
     bool bench{false};
 };
@@ -29,7 +29,7 @@ void initialise_argument_parser(sharg::parser &parser, cmd_arguments &args) {
     parser.add_option(args.k, sharg::config{.short_id = 'k', .long_id = "k-mer", .description = "k-mer length"});
     parser.add_option(args.shapes, sharg::config{.long_id = "shapes", .description = "list of shape values"});
     parser.add_flag(args.locate, sharg::config{.long_id = "locate", .description = "locate with the FlatMap of the rshash last level (key -> positions) instead of lookup with a hash set"});
-    parser.add_option(args.t, sharg::config{.short_id = 't', .long_id = "threshold", .description = "like rshash -t: only the k-mers/shapes occurring less than t times in the text (canonical k-mers: positions of the k-mer or its reverse complement, shapes: forward plus reverse occurrences of the shape value) are found; 0: all"});
+    parser.add_option(args.t, sharg::config{.short_id = 't', .long_id = "threshold", .description = "like rshash -t: only the k-mers/shapes occurring less than t times in the text (canonical k-mers: positions of the k-mer or its reverse complement, shapes: forward plus reverse occurrences of the shape value) are found; 0: all. several values (-t 0 -t 100 ...): the counts are built once and every query file is reported once per value (with a line \"threshold = t\")"});
     parser.add_flag(args.bench, sharg::config{.long_id = "bench", .description = "benchmark single random text k-mers (pos) and random k-mers (neg) like rshash bench"});
 }
 
@@ -102,34 +102,75 @@ int main(int argc, char** argv)
     std::cout << "building " << (args.locate ? "hashmap" : "hashtable") << "...\n";
     const bool use_shapes = args.shapes[0] != std::numeric_limits<uint64_t>::max();
 
+    // symmetric shapes (value == reverse_shape(value)): the forward and the reverse structure of a shape contain the
+    // same keys, so like k-mers one structure of canonical keys per shape is enough (min of the shape value on the
+    // forward and on the reverse strand). the shapes are then scanned one by one with windows of their own length
+    // (no aligned window, so also shapes whose aligned window would exceed 64 bases)
+    const bool canonical_shapes = use_shapes && std::ranges::all_of(args.shapes, [](const uint64_t v) { return v == reverse_shape(v); });
     Shapes64 shapes;
-    if(use_shapes)
+    if(canonical_shapes) {
+        shapes.length = 0;
+        for(const uint64_t v : args.shapes) {
+            shapes.shapes.push_back(shape64_create(v));
+            shapes.length = std::max(shapes.length, shapes.shapes.back().length);
+        }
+        std::cout << "symmetric shapes: one canonical structure per shape\n";
+    }
+    else if(use_shapes)
         shapes = shape64_create(args.shapes);
     const size_t no_shapes = use_shapes ? shapes.shapes.size() : 0;
-    // fwd and rev structure per shape, one canonical structure for k-mers
-    const size_t no_structures = use_shapes ? 2*no_shapes : 1;
+    // fwd and rev structure per shape (one canonical structure per symmetric shape), one canonical structure for k-mers
+    const size_t no_structures = use_shapes ? (canonical_shapes ? no_shapes : 2*no_shapes) : 1;
     const size_t window_size = use_shapes ? shapes.length : args.k;
-    const ShapeBorders borders = use_shapes ? shape_borders(shapes) : ShapeBorders{};
+    const ShapeBorders borders = use_shapes && !canonical_shapes ? shape_borders(shapes) : ShapeBorders{};
+
+    // canonical key of symmetric shape i in a window of length W (the shape at the end of the window that holds
+    // the low bits of value, i.e. at the other end of value_rev)
+    auto canonical_values = [&](const rshash::kmerview_result &window, const size_t i, const unsigned W) {
+        const Shape64 &shape = shapes.shapes[i];
+        const mask128_t mask_rc = mask128_shl(shape.mask, 2 * (W - shape.length));
+        const uint64_t fwd = _pext_u64(window.value, shape.mask.lo) | (_pext_u64(window.value_hi, shape.mask.hi) << std::popcount(shape.mask.lo));
+        const uint64_t rev = _pext_u64(window.value_rev, mask_rc.lo) | (_pext_u64(window.value_rev_hi, mask_rc.hi) << std::popcount(mask_rc.lo));
+        return std::make_pair(fwd, rev);
+    };
+    auto canonical_key = [&](const rshash::kmerview_result &window, const size_t i, const unsigned W) {
+        const auto [fwd, rev] = canonical_values(window, i, W);
+        return std::min(fwd, rev);
+    };
 
     // with a threshold, the number of occurrences of every key of every structure (lookup and locate)
-    const bool use_counts = args.t > 0;
+    const bool use_counts = std::ranges::any_of(args.t, [](const uint64_t t) { return t > 0; });
+    // the threshold of the current query report (0: all, i.e. no k-mer/shape is filtered)
+    auto effective_threshold = [](const uint64_t t) { return t > 0 ? t : std::numeric_limits<uint64_t>::max(); };
+    uint64_t threshold = effective_threshold(args.t.empty() ? 0 : args.t[0]);
     std::vector<gtl::flat_hash_set<uint64_t>> hts(args.locate || use_counts ? 0 : no_structures);
     std::vector<FlatMap> hms(args.locate && !use_counts ? no_structures : 0);
     std::vector<gtl::flat_hash_map<uint64_t, uint64_t>> counts(use_counts ? no_structures : 0);
 
-    // calls f(key, text position) for all text k-mers/shapes of structure j: the forward (even j) or reverse
+    // calls f(key, text position, forward) for all text k-mers/shapes of structure j: the forward (even j) or reverse
     // (odd j) values of shape j/2, for k-mers the canonical k-mers (j = 0)
     auto for_each_text_key = [&](const size_t j, auto &&f) {
-        if(use_shapes) {
+        if(canonical_shapes) {
+            const unsigned W = shapes.shapes[j].length;
+            for(size_t s = 0; s < text.size(); s++) {
+                uint64_t pos = seq_offsets[s];
+                for(auto && window : text[s] | rshash::views::kmer_view({.window_size = W}))
+                {
+                    const auto [fwd, rev] = canonical_values(window, j, W);
+                    f(std::min(fwd, rev), pos++, fwd <= rev);
+                }
+            }
+        }
+        else if(use_shapes) {
             const Shape64 shape = shapes.shapes[j / 2];
             const bool fwd = j % 2 == 0;
             for(size_t s = 0; s < text.size(); s++) {
                 uint64_t pos = seq_offsets[s];
                 for(auto && window : text[s] | rshash::views::kmer_view({.window_size = shape.length})) {
                     if(fwd)
-                        f(_pext_u64(window.value, shape.mask.lo) | (_pext_u64(window.value_hi, shape.mask.hi) << shape.lo_weight), pos);
+                        f(_pext_u64(window.value, shape.mask.lo) | (_pext_u64(window.value_hi, shape.mask.hi) << shape.lo_weight), pos, true);
                     else
-                        f(_pext_u64(window.value, shape.mask_rev.lo) | (_pext_u64(window.value_hi, shape.mask_rev.hi) << shape.rev_lo_weight), pos);
+                        f(_pext_u64(window.value, shape.mask_rev.lo) | (_pext_u64(window.value_hi, shape.mask_rev.hi) << shape.rev_lo_weight), pos, false);
                     pos++;
                 }
             }
@@ -138,27 +179,33 @@ int main(int argc, char** argv)
             for(size_t s = 0; s < text.size(); s++) {
                 uint64_t pos = seq_offsets[s];
                 for(auto && window : text[s] | rshash::views::kmer_view({.window_size = args.k})) {
-                    f(std::min<uint64_t>(window.value, window.value_rev), pos);
+                    f(std::min<uint64_t>(window.value, window.value_rev), pos, window.value <= window.value_rev);
                     pos++;
                 }
             }
         }
     };
 
+    // locate: the entries are the same as on the rshash last level (sequence, position in the sequence, orientation)
+    const EntryEncoder encoder(seq_offsets);
+    std::vector<bool> forward(args.locate && !use_counts ? seq_offsets.back() : 0);
     for(size_t j = 0; j < no_structures; j++) {
         if(use_counts) {
             // every text position once: the key of a window is counted once per position
-            for_each_text_key(j, [&](const uint64_t key, const uint64_t) { counts[j][key]++; });
+            for_each_text_key(j, [&](const uint64_t key, const uint64_t, const bool) { counts[j][key]++; });
         }
         else if(args.locate) {
             // as on the rshash last level: the (key, position) pairs are sorted instead of hashed one by one
             std::vector<KeyValue> pairs;
-            for_each_text_key(j, [&](const uint64_t key, const uint64_t pos) { pairs.push_back({key, static_cast<uint32_t>(pos)}); });
+            for_each_text_key(j, [&](const uint64_t key, const uint64_t pos, const bool fwd) {
+                pairs.push_back({key, static_cast<uint32_t>(pos)});
+                forward[pos] = fwd;
+            });
             sort_unique(pairs);
-            hms[j] = FlatMap::from_sorted(pairs);
+            hms[j] = FlatMap::from_sorted(pairs, encoder.width, [&](const KeyValue &p) { return encoder(p.value, forward[p.value]); });
         }
         else
-            for_each_text_key(j, [&](const uint64_t key, const uint64_t) { hts[j].insert(key); });
+            for_each_text_key(j, [&](const uint64_t key, const uint64_t, const bool) { hts[j].insert(key); });
     }
 
     std::chrono::high_resolution_clock::time_point t_build_stop = std::chrono::high_resolution_clock::now();
@@ -216,19 +263,48 @@ int main(int argc, char** argv)
                 const uint64_t kr = pext128(window.value_rev, window.value_rev_hi, shape.w_mask_rev);
                 const uint64_t kr_fwd = pext128(window.value, window.value_hi, mask128_shl(shape.mask, 2 * (L - shape.w_rev_dist_right - shape.length)));
                 const uint64_t fwd = count_of(2*i, kf), rev = count_of(2*i+1, kr);
-                if(is_active(active, 2*i) && fwd + count_of(2*i+1, kf_rev) < args.t)
+                if(is_active(active, 2*i) && fwd + count_of(2*i+1, kf_rev) < threshold)
                     no_positions += fwd;
-                if(is_active(active, 2*i+1) && count_of(2*i, kr_fwd) + rev < args.t)
+                if(is_active(active, 2*i+1) && count_of(2*i, kr_fwd) + rev < threshold)
                     no_positions += rev;
             }
             return no_positions;
         }
         const uint64_t c = count_of(0, std::min<uint64_t>(window.value, window.value_rev));
-        return c < args.t ? c : 0;
+        return c < threshold ? c : 0;
+    };
+
+    // locate: number of positions of all shapes (fwd and rev) of the window; like rshash locate_last_level
+    // the positions are iterated over (but not reported) and counted
+    auto iterate_positions = [](const FlatMap::Span values) {
+        for(uint64_t v : values)
+            do_not_optimize(v);
+        return (uint64_t) values.size();
+    };
+
+    // symmetric shapes: number of text positions of canonical key `key` of shape j (with a threshold: forward plus
+    // reverse occurrences, 0 if >= threshold) and whether it is found
+    auto canonical_positions = [&](const size_t j, const uint64_t key) -> uint64_t {
+        if(use_counts) {
+            const uint64_t c = count_of(j, key);
+            return c < threshold ? c : 0;
+        }
+        return iterate_positions(hms[j].find(key));
+    };
+    auto canonical_found = [&](const size_t j, const uint64_t key) -> bool {
+        if(use_counts)
+            return canonical_positions(j, key) > 0;
+        return hts[j].contains(key);
     };
 
     // lookup: whether any shape (fwd or rev) of the window is found
     auto lookup_window = [&](const rshash::kmerview_result &window, const uint64_t active = ~uint64_t{0}) {
+        if(canonical_shapes) {
+            for(size_t i = 0; i < no_shapes; i++)
+                if(canonical_found(i, canonical_key(window, i, window_size)))
+                    return true;
+            return false;
+        }
         if(use_counts)
             return count_window(window, active) > 0;
         if(use_shapes) {
@@ -244,14 +320,13 @@ int main(int argc, char** argv)
         return hts[0].contains(std::min<uint64_t>(window.value, window.value_rev));
     };
 
-    // locate: number of positions of all shapes (fwd and rev) of the window; like rshash locate_last_level
-    // the positions are iterated over (but not reported) and counted
-    auto iterate_positions = [](const FlatMap::Span values) {
-        for(uint32_t v : values)
-            do_not_optimize(v);
-        return (uint64_t) values.size();
-    };
     auto locate_window = [&](const rshash::kmerview_result &window, const uint64_t active = ~uint64_t{0}) {
+        if(canonical_shapes) {
+            uint64_t no_positions = 0;
+            for(size_t i = 0; i < no_shapes; i++)
+                no_positions += canonical_positions(i, canonical_key(window, i, window_size));
+            return no_positions;
+        }
         if(use_counts)
             return count_window(window, active);
         if(use_shapes) {
@@ -349,6 +424,10 @@ int main(int argc, char** argv)
         std::vector<seqan3::bitpacked_sequence<seqan3::dna4>> queries;
         load_file(query_file, queries);
 
+        // one report per threshold (a single report without threshold)
+        const std::vector<uint64_t> report_thresholds = use_counts ? args.t : std::vector<uint64_t>{0};
+        for(const uint64_t report_threshold : report_thresholds) {
+        threshold = effective_threshold(report_threshold);
         std::cout << "querying...\n";
         uint64_t kmers = 0;
         uint64_t found_kmers = 0;
@@ -382,7 +461,27 @@ int main(int argc, char** argv)
                     kmers++;
                 }
             };
-            if(use_shapes)
+            if(canonical_shapes) {
+                // every shape on its own with windows of its length: all its occurrences in the query
+                for(size_t i = 0; i < no_shapes; i++) {
+                    const unsigned W = shapes.shapes[i].length;
+                    for (auto&& window : query | rshash::views::kmer_view({.window_size = W})) {
+                        const uint64_t key = canonical_key(window, i, W);
+                        bool found;
+                        if(args.locate) {
+                            const uint64_t no_positions = canonical_positions(i, key);
+                            found_positions += no_positions;
+                            found = no_positions > 0;
+                        }
+                        else
+                            found = canonical_found(i, key);
+                        found_query |= found;
+                        found_kmers += found;
+                        kmers++;
+                    }
+                }
+            }
+            else if(use_shapes)
                 scan(padded_query(query, borders));
             else
                 scan(query);
@@ -395,6 +494,8 @@ int main(int argc, char** argv)
         double ns_per_read = (double) elapsed.count() / queries.size();
 
         std::cout << "==== query report: " << query_file.string() << '\n';
+        if(use_counts)
+            std::cout << "threshold = " << report_threshold << '\n';
         std::cout << "num_kmers = " << kmers << '\n';
         std::cout << "num_reads = " << queries.size() << '\n';
         std::cout << "num_positive_kmers = " << found_kmers << " (" << (double) found_kmers/kmers*100 << "%)\n";
@@ -405,6 +506,7 @@ int main(int argc, char** argv)
         std::cout << "num_found_queries = " << found_queries << " (" << (double) found_queries/queries.size()*100 << "%)\n";
         std::cout << "query_mem = " << peak_rss_kb() << '\n';
         std::cout << "==== end query report\n";
+        }
     }
 
     return 0;

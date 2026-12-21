@@ -10,6 +10,7 @@
 #include <cereal/types/vector.hpp>
 #include "kxsort.h"
 #include "compact_vector.hpp"
+#include "position_entry.hpp"
 
 
 // (key, value) pair of a structure built by sorting instead of hashing every pair
@@ -37,13 +38,11 @@ inline void sort_unique(std::vector<KeyValue> &pairs) {
 }
 
 
-// the values (text positions) are stored in a compact vector with the bit width of the largest value; compiled with
-// FLATMAP_STD_VECTOR, they are stored as 32-bit integers in a std::vector (for comparison); compiled with
-// FLATMAP_ENCODED, the compact vector stores the positional information as the u2o table of piscem-style rshash:
-// (sequence id << (ref_len_bits + 1)) | (position in sequence << 1) | forward, see from_sorted_encoded
+// the values are entries (sequence, position in the sequence, orientation; see position_entry.hpp) in a compact vector;
+// compiled with FLATMAP_STD_VECTOR, they are stored as 64-bit integers in a std::vector (for comparison)
 struct FlatMap {
     using Key = uint64_t;
-    using Value = uint32_t;
+    using Value = uint64_t;
 #ifdef FLATMAP_STD_VECTOR
     using Values = std::vector<Value>;
     using Span = std::span<const Value>;
@@ -105,37 +104,9 @@ struct FlatMap {
     }
 
     // from pairs sorted by sort_unique: every key is hashed once, the values are copied in order
-#ifdef FLATMAP_ENCODED
-    // number of bits of the position in a sequence (the u2o table's ref_len_bits), needed to decode an entry
-    uint64_t ref_len_bits = 0;
-
-    // from pairs sorted by sort_unique whose keys are shifted left by key_shift bits (the shifted out bits are
-    // used by encode, e.g. the orientation); encode(pair) returns the entry of width bits
+    // encode(pair) returns the entry of the pair, it has width bits
     template <typename Encode>
-    static FlatMap from_sorted_encoded(const std::vector<KeyValue> &pairs, const uint64_t width, const int key_shift,
-        const uint64_t ref_len_bits, Encode &&encode) {
-        FlatMap result;
-        result.ref_len_bits = ref_len_bits;
-        size_t no_keys = 0;
-        for (size_t i = 0; i < pairs.size(); i++)
-            no_keys += (i == 0 || (pairs[i].key >> key_shift) != (pairs[i-1].key >> key_shift));
-
-        result.index.reserve(no_keys);
-        bits::compact_vector::builder builder(pairs.size(), width);
-        for (size_t i = 0; i < pairs.size();) {
-            const Key key = pairs[i].key >> key_shift;
-            const uint32_t offset = static_cast<uint32_t>(i);
-            for (; i < pairs.size() && (pairs[i].key >> key_shift) == key; i++)
-                builder.push_back(encode(pairs[i]));
-            result.index.emplace(key, Entry{.offset = offset, .size = static_cast<uint32_t>(i - offset)});
-        }
-        builder.build(result.values);
-
-        return result;
-    }
-#endif
-
-    static FlatMap from_sorted(const std::vector<KeyValue> &pairs) {
+    static FlatMap from_sorted(const std::vector<KeyValue> &pairs, const unsigned width, Encode &&encode) {
         FlatMap result;
         size_t no_keys = 0;
         for (size_t i = 0; i < pairs.size(); i++)
@@ -145,19 +116,16 @@ struct FlatMap {
 #ifdef FLATMAP_STD_VECTOR
         result.values.reserve(pairs.size());
 #else
-        Value max_value = 0;
-        for (const KeyValue &pair : pairs)
-            max_value = std::max<Value>(max_value, pair.value);
-        bits::compact_vector::builder builder(pairs.size(), std::max<uint64_t>(1, std::bit_width(max_value)));
+        bits::compact_vector::builder builder(pairs.size(), width);
 #endif
         for (size_t i = 0; i < pairs.size();) {
             const Key key = pairs[i].key;
             const uint32_t offset = static_cast<uint32_t>(i);
             for (; i < pairs.size() && pairs[i].key == key; i++) {
 #ifdef FLATMAP_STD_VECTOR
-                result.values.push_back(pairs[i].value);
+                result.values.push_back(encode(pairs[i]));
 #else
-                builder.push_back(pairs[i].value);
+                builder.push_back(encode(pairs[i]));
 #endif
             }
             result.index.emplace(key, Entry{.offset = offset, .size = static_cast<uint32_t>(i - offset)});
@@ -173,7 +141,7 @@ struct FlatMap {
         size_t total = 0;
 
         total += sizeof(index);
-        total += index.capacity() * sizeof(decltype(index)::value_type);
+        total += index.capacity() * (sizeof(decltype(index)::value_type) + 1); // and a control byte per slot
 
 #ifdef FLATMAP_STD_VECTOR
         total += sizeof(values);

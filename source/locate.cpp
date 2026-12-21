@@ -78,13 +78,14 @@ template<int no_shapes, bool use_ht>
 inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_hi, const uint64_t kmer_rc, const uint64_t kmer_rc_hi,
     std::vector<uint64_t> &positions, uint64_t &no_positions, const uint64_t active)
 {
-    if(!store_last_level)
+    // without a last level: only the core lists (if any), the cores in the tables are not stored
+    if(!store_last_level && !core_lists)
         return false;
 
     if constexpr (use_ht && no_shapes > 0) {
         if(core_lists) {
             const CoreMap::Result result = core_map.query<false>({kmer, kmer_hi}, {kmer_rc, kmer_rc_hi}, active, no_positions);
-            if(result != CoreMap::Result::in_tables)
+            if(result != CoreMap::Result::in_tables || !store_last_level)
                 return result == CoreMap::Result::found;
         }
     }
@@ -104,8 +105,8 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
                 uint64_t begin, end;
                 if(!map.find(key, begin, end))
                     return;
-                // the positions (of the kernel) are iterated over, but not reported
-                for(uint64_t o = begin; o < end; o++) do_not_optimize(map.values.access(o) - dist + shapes.overlap); // positions.push_back(...)
+                // the entries (sequence, position, orientation) are iterated over, but not decoded and reported
+                for(uint64_t o = begin; o < end; o++) do_not_optimize(map.values.access(o)); // positions.push_back(...)
                 no_positions += times * (end - begin);
                 found = true;
                 return;
@@ -115,13 +116,8 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
             const auto values = (canonical ? canonical_maps[j] : hashmaps[j]).find(key);
             if(values.empty())
                 return;
-            // the positions (of the kernel) are iterated over, but not reported
-#ifdef FLATMAP_ENCODED
-            // the encoded entries (sequence id, position, orientation) are touched once, but not decoded
-            for(uint64_t v : values) do_not_optimize(v);
-#else
-            for(uint32_t v : values) do_not_optimize(v - dist + shapes.overlap); // positions.push_back(...)
-#endif
+            // the entries (sequence, position, orientation) are iterated over, but not decoded and reported
+            for(uint64_t v : values) do_not_optimize(v); // positions.push_back(...)
             no_positions += times * values.size();
         }
         else {
@@ -137,7 +133,10 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
         found = true;
     };
 
-    if constexpr (no_shapes > 0) {
+    // the last level shapes (none: k-mers) and their placements within the query
+    const int no_ll_shapes = ll_shapes.size();
+    const uint64_t ll_active = last_level_active(active);
+    if(no_ll_shapes > 0) {
         int i = 0;
         // symmetric shapes: the reverse value is the reverse complement of the forward value (the reverse placement
         // covers the same bases), so only the canonical value of the forward placement is looked up. its structure
@@ -145,22 +144,22 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
         // palindromic value (both placements hit the same positions), which counts twice as with a forward and a
         // reverse structure
         for(; i < number_symmetric; ++i) {
-            const Shape64 &shape = shapes.shapes[i];
+            const Shape64 &shape = ll_shapes[i];
             const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
             const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
-            if((active >> (2*i)) & 1)
+            if((ll_active >> (2*i)) & 1)
                 count(true, i, std::min(shape_fwd, shape_rev), shape.w_dist_right, 1 + (shape_fwd == shape_rev));
         }
-        for(; i < no_shapes; ++i) {
-            const Shape64 &shape = shapes.shapes[i];
+        for(; i < no_ll_shapes; ++i) {
+            const Shape64 &shape = ll_shapes[i];
             // the shape values are only extracted when the last level is reached
             const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
             const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
             const size_t j = 2 * (i - number_symmetric);
             // only the placements within the query (bit 2i forward, 2i+1 reverse of active)
-            if((active >> (2*i)) & 1)
+            if((ll_active >> (2*i)) & 1)
                 count(false, j, shape_fwd, shape.w_dist_right);
-            if((active >> (2*i + 1)) & 1)
+            if((ll_active >> (2*i + 1)) & 1)
                 count(false, j + 1, shape_rev, shape.w_rev_dist_right);
         }
     }
@@ -199,15 +198,17 @@ uint64_t RSHash::locate_kmers(const std::vector<mask128_t> &kmers, std::vector<u
         const mask128_t kmer_rc = crc128(kmer, window_size);
         locate_query_words<no_shapes>(Window{kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi}, shapes_fwd, shapes_rev, kernel, kernel_rev);
 
-        if(locate_level.template operator()<1>(r1, s1_select))
-            continue;
+        const uint64_t found_before = found_kmers;
+        bool on_level = locate_level.template operator()<1>(r1, s1_select);
         if constexpr (max_level >= 2)
-            if(locate_level.template operator()<2>(r2, s2_select))
-                continue;
+            on_level = on_level || locate_level.template operator()<2>(r2, s2_select);
         if constexpr (max_level >= 3)
-            if(locate_level.template operator()<3>(r3, s3_select))
-                continue;
-        found_kmers += locate_last_level<no_shapes, use_ht>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi, positions, no_positions);
+            on_level = on_level || locate_level.template operator()<3>(r3, s3_select);
+        // the last level: for the windows whose minimisers are not stored on the levels, and with ll_always for all
+        // (its text windows are not on the levels, so their positions are added, but a window counts once)
+        if(!on_level || ll_always)
+            if(locate_last_level<no_shapes, use_ht>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi, positions, no_positions) && found_kmers == found_before)
+                found_kmers++;
     }
 
     delete[] offsets;
@@ -478,6 +479,8 @@ bool RSHash::streaming_locate1(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     continue;
                 }
             }
+            const uint64_t found_before = found_kmers;
+            bool ll_queried = false;
             locate_query_words<no_shapes>(window, shapes_fwd, shapes_rev, kernel, kernel_rev);
             if constexpr (no_shapes > 0) {
                 if(active != borders.all)
@@ -504,8 +507,15 @@ bool RSHash::streaming_locate1(const seqan3::bitpacked_sequence<seqan3::dna4> &q
             }
             else {
                 found_kmers += locate_last_level<no_shapes, use_ht>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, positions, no_positions, active);
+                ll_queried = true;
                 current_neg_minimiser1 = minimiser1;
             }
+            // the last level for the other windows as well (set_ll_always): its text windows are not on the levels, so
+            // their positions are added, but a window counts once
+            if(ll_always && !ll_queried &&
+               locate_last_level<no_shapes, use_ht>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, positions, no_positions, active) &&
+               found_kmers == found_before)
+                found_kmers++;
         }
     };
     if constexpr (no_shapes > 0)
@@ -561,6 +571,8 @@ bool RSHash::streaming_locate2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     continue;
                 }
             }
+            const uint64_t found_before = found_kmers;
+            bool ll_queried = false;
             locate_query_words<no_shapes>(window, shapes_fwd, shapes_rev, kernel, kernel_rev);
             if constexpr (no_shapes > 0) {
                 if(active != borders.all)
@@ -609,10 +621,17 @@ bool RSHash::streaming_locate2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                 }
                 else {
                     found_kmers += locate_last_level<no_shapes, use_ht>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, positions, no_positions, active);
+                    ll_queried = true;
                     current_neg_minimiser1 = minimiser1;
                     current_neg_minimiser2 = minimiser2;
                 }
             }
+            // the last level for the other windows as well (set_ll_always): its text windows are not on the levels, so
+            // their positions are added, but a window counts once
+            if(ll_always && !ll_queried &&
+               locate_last_level<no_shapes, use_ht>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, positions, no_positions, active) &&
+               found_kmers == found_before)
+                found_kmers++;
         }
     };
     if constexpr (no_shapes > 0)
@@ -679,6 +698,8 @@ bool RSHash::streaming_locate3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     continue;
                 }
             }
+            const uint64_t found_before = found_kmers;
+            bool ll_queried = false;
             locate_query_words<no_shapes>(window, shapes_fwd, shapes_rev, kernel, kernel_rev);
             if constexpr (no_shapes > 0) {
                 if(active != borders.all)
@@ -752,12 +773,19 @@ bool RSHash::streaming_locate3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     }
                     else {
                         found_kmers += locate_last_level<no_shapes, use_ht>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, positions, no_positions, active);
+                        ll_queried = true;
                         current_neg_minimiser1 = minimiser1;
                         current_neg_minimiser2 = minimiser2;
                         current_neg_minimiser3 = minimiser3;
                     }
                 }
             }
+            // the last level for the other windows as well (set_ll_always): its text windows are not on the levels, so
+            // their positions are added, but a window counts once
+            if(ll_always && !ll_queried &&
+               locate_last_level<no_shapes, use_ht>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, positions, no_positions, active) &&
+               found_kmers == found_before)
+                found_kmers++;
         }
     };
     if constexpr (no_shapes > 0)

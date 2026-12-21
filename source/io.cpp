@@ -84,9 +84,6 @@ void save(Archive& ar, const FlatMap& map) {
         ar(key, entry.offset, entry.size);
 
     ar(map.values);
-#ifdef FLATMAP_ENCODED
-    ar(map.ref_len_bits);
-#endif
 }
 
 template <class Archive>
@@ -108,14 +105,18 @@ void load(Archive& ar, FlatMap& map) {
     }
 
     ar(map.values);
-#ifdef FLATMAP_ENCODED
-    ar(map.ref_len_bits);
-#endif
 }
 
 
 template <class Archive>
 void save(Archive& ar, const CoreMap& map) {
+    // bitvector index: marked by an index size of ~0 (older indexes have a hash table)
+    if (map.bitvector_index) {
+        ar(~std::size_t{0}, map.list_cores, map.list_starts);
+        ar(std::vector<uint64_t>(map.table_cores.begin(), map.table_cores.end()));
+        ar(map.left, map.right, map.positions);
+        return;
+    }
     ar(static_cast<std::size_t>(map.index.size()));
     for (const auto& [core, entry] : map.index)
         ar(core, entry.offset, entry.size);
@@ -127,6 +128,15 @@ void load(Archive& ar, CoreMap& map) {
     std::size_t size;
     ar(size);
     map.index.clear();
+    map.bitvector_index = size == ~std::size_t{0};
+    if (map.bitvector_index) {
+        std::vector<uint64_t> table_cores;
+        ar(map.list_cores, map.list_starts, table_cores);
+        map.initialise_select();
+        map.table_cores = gtl::flat_hash_set<uint64_t>(table_cores.begin(), table_cores.end());
+        ar(map.left, map.right, map.positions);
+        return;
+    }
     map.index.reserve(size);
     for (std::size_t i = 0; i < size; ++i) {
         uint64_t core;
@@ -154,9 +164,11 @@ int RSHash::save(const std::filesystem::path &filepath) {
         archive(ef);
     archive(store_last_level);
     archive(number_symmetric, shape_order, canonical_sets, canonical_maps);
+    archive(custom_ll_shapes, ht_shape_order, ll_shapes);
     archive(core_lists);
     if(core_lists)
         archive(core_map, canonical_bitvectors, bitvectors);
+    archive(position_bits);
 
     out.close();
     return 0;
@@ -198,6 +210,14 @@ int RSHash::load(const std::filesystem::path &filepath) {
             std::swap(canonical_maps, hashmaps);
         }
     }
+    // the hash table shapes (not stored by older indexes: the last level has the shapes)
+    custom_ll_shapes = false;
+    ht_shape_order.clear();
+    ll_shapes = shapes.shapes;
+    if(in.peek() != std::ifstream::traits_type::eof())
+        archive(custom_ll_shapes, ht_shape_order, ll_shapes);
+    if(number_shapes == 0 && !custom_ll_shapes)
+        ll_shapes.clear();
     // older indexes have all shapes in the hash tables
     core_lists = bitvector_tables = false;
     canonical_bitvectors.clear();
@@ -208,10 +228,15 @@ int RSHash::load(const std::filesystem::path &filepath) {
         archive(core_map);
         core_map.initialise(shapes);
         // older indexes have the shapes of the cores without lists in hash tables
-        bitvector_tables = in.peek() != std::ifstream::traits_type::eof();
-        if(bitvector_tables)
+        // the shapes of the other cores in hash tables (canonical_maps, hashmaps): no bitvectors
+        if(in.peek() != std::ifstream::traits_type::eof())
             archive(canonical_bitvectors, bitvectors);
+        bitvector_tables = !canonical_bitvectors.empty() || !bitvectors.empty();
     }
+    // older indexes store positions in the concatenated text on the last level
+    position_bits = 0;
+    if(in.peek() != std::ifstream::traits_type::eof())
+        archive(position_bits);
     in.close();
 
     this->s1_select = sux::bits::SimpleSelect(reinterpret_cast<uint64_t*>(s1.data()), s1.size(), 3);
