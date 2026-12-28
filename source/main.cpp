@@ -4,7 +4,7 @@
 
 std::vector<mask128_t> rand_kmers(const uint64_t n, const uint64_t k)
 {
-    const uint64_t mask_hi = compute_mask(2*(k - 32));
+    const mask128_t mask = compute_mask128(2*k);
 
     std::uniform_int_distribution<uint64_t> distr;
     std::mt19937_64 m_rand(1);
@@ -12,8 +12,8 @@ std::vector<mask128_t> rand_kmers(const uint64_t n, const uint64_t k)
     kmers.reserve(n);
 
     for (uint64_t i = 0; i < n; ++i) {
-        const uint64_t kmer_lo = distr(m_rand);
-        const uint64_t kmer_hi = distr(m_rand) & mask_hi;
+        const uint64_t kmer_lo = distr(m_rand) & mask.lo;
+        const uint64_t kmer_hi = distr(m_rand) & mask.hi;
         kmers.push_back(mask128_t{kmer_lo, kmer_hi});
     }
 

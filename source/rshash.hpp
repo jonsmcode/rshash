@@ -172,7 +172,7 @@ private:
     // keep predicate of process_canonical_kmers/process_freq_kmers that accepts all k-mers/shapes (no threshold)
     struct KeepAll { bool operator()(uint64_t) const { return true; } };
     // add function of process_freq_kmers for the values that are not needed
-    struct Skip { void operator()(uint64_t, uint32_t) const {} };
+    struct Skip { void operator()(uint64_t, uint64_t) const {} };
     template <typename Add, typename Keep>
     void process_canonical_kmers(Add&&, Keep&&, const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
     template <typename F>
@@ -186,8 +186,8 @@ private:
     void last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
     using Counts = std::vector<gtl::flat_hash_map<uint64_t, uint16_t>>;
     bool stored_placement(uint64_t, int, bool, const Counts &, uint64_t &, mask128_t &);
-    std::vector<uint32_t> build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Counts &, const EntryEncoder &, bool lookup_only = false);
-    std::vector<KeyValue> core_shapes(const std::vector<uint32_t> &, int, bool, bool, const Counts &);
+    std::vector<uint64_t> build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Counts &, const EntryEncoder &, bool lookup_only = false);
+    std::vector<KeyValue> core_shapes(const std::vector<uint64_t> &, int, bool, bool, const Counts &);
     template<int level>
     inline uint64_t find_minimiser(const uint64_t, const uint64_t, size_t &, size_t &);
     template<int level>
@@ -296,7 +296,7 @@ public:
         m_hasher1(seed1), m_hasher2(seed2), m_hasher3(seed3)
     {}
     RSHash(uint8_t const k, uint8_t const level, uint8_t const m1, uint8_t const m2, uint8_t const m3,
-            uint8_t const m_thres1, uint8_t const m_thres2, uint8_t const m_thres3, uint16_t const threshold, bool const loc, bool const ht)
+            uint16_t const m_thres1, uint16_t const m_thres2, uint16_t const m_thres3, uint16_t const threshold, bool const loc, bool const ht)
         : 
         shapes(shape64_create(std::vector<uint64_t>{std::numeric_limits<uint64_t>::max()})),
         number_shapes(0), k(k),
@@ -312,7 +312,7 @@ public:
         m_hasher1(seed1), m_hasher2(seed2), m_hasher3(seed3)
     {}
     RSHash(Shapes64 const &shapes, uint8_t const level, uint8_t const m1, uint8_t const m2, uint8_t const m3,
-            uint8_t const m_thres1, uint8_t const m_thres2, uint8_t const m_thres3, uint16_t const threshold, bool const loc, bool const ht)
+            uint16_t const m_thres1, uint16_t const m_thres2, uint16_t const m_thres3, uint16_t const threshold, bool const loc, bool const ht)
         :
         shapes(shapes), number_shapes(shapes.shapes.size()),
         k(this->shapes.kernel_length),
@@ -320,8 +320,7 @@ public:
         loc(loc), use_ht(ht),
         span1(this->k-m1+1), span2(this->k-m2+1), span3(this->k-m3+1),
         window_size(this->shapes.length), windowmask(compute_mask128(2u * window_size)),
-        // windowshift(2 * (this->shapes.length-1)),
-        windowshift(2 * (this->shapes.length-33)),
+        windowshift(last_base_shift(window_size)),
         mmermask1(compute_mask(2u * m1)), mmermask2(compute_mask(2u * m2)), mmermask3(compute_mask(2u * m3)),
         endpoints(std::vector<uint64_t>{}, 1),
         r1(std::vector<uint64_t>{}, 1),
@@ -344,6 +343,8 @@ public:
         }
         ll_shapes = this->shapes.shapes;
     }
+    // the shift of the last base of a window within its word: the low word for windows of at most 32 bases, else the high
+    static constexpr uint64_t last_base_shift(const uint64_t window) { return 2 * (window <= 32 ? window - 1 : window - 33); }
     uint8_t getk() { return window_size; }
     Shapes64 getshapes() { return shapes; }
     // number of k-mers/shape windows the streaming lookup and locate check in a query of length L

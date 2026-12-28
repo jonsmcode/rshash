@@ -184,6 +184,9 @@ int RSHash::load(const std::filesystem::path &filepath) {
         s1, s2, s3, si, endpoints, r1, r2, r3, offsets1, offsets2, offsets3, offsetsi, text,
         loc, use_ht, hashsets, hashmaps);
 
+    // indexes of shapes with windows of at most 32 bases built before the fix of last_base_shift store another value
+    windowshift = last_base_shift(window_size);
+
     size_t no_ri;
     archive(no_ri);
     ri.clear();

@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <vector>
 #include <gtl/phmap.hpp>
 #include <cereal/cereal.hpp>
@@ -14,15 +15,15 @@
 
 
 // (key, value) pair of a structure built by sorting instead of hashing every pair
-struct [[gnu::packed]] KeyValue {
+struct KeyValue {
     uint64_t key;
-    uint32_t value;
+    uint64_t value;
 };
 
 struct RadixTraitsKeyValue {
-    static const int nBytes = 12;
+    static const int nBytes = 16;
     int kth_byte(const KeyValue &x, int k) {
-        if (k >= 4) return x.key >> ((k - 4) * 8) & 0xFF;
+        if (k >= 8) return x.key >> ((k - 8) * 8) & 0xFF;
         return x.value >> (k * 8) & 0xFF;
     }
     bool compare(const KeyValue &x, const KeyValue &y) {
@@ -107,6 +108,8 @@ struct FlatMap {
     // encode(pair) returns the entry of the pair, it has width bits
     template <typename Encode>
     static FlatMap from_sorted(const std::vector<KeyValue> &pairs, const unsigned width, Encode &&encode) {
+        if (pairs.size() > UINT32_MAX)
+            throw std::runtime_error("more than 2^32 positions in a hash table of the last level");
         FlatMap result;
         size_t no_keys = 0;
         for (size_t i = 0; i < pairs.size(); i++)

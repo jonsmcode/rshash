@@ -459,8 +459,13 @@ inline bool RSHash::extend_in_text(uint64_t &text_pos, uint64_t start, uint64_t 
             // text_pos is the last base of the window, the window is extended until its end leaves the sequence
             if(++text_pos < end) {
                 const uint64_t new_rank = get_base(text_pos);
-                window_lo = (window_lo >> 2) | ((window_hi & 3ULL) << 62);
-                window_hi = (window_hi >> 2) | (new_rank << windowshift);
+                if(window_size <= 32)
+                    // the window lies in the low word (as in fill_buffer128)
+                    window_lo = (window_lo >> 2) | (new_rank << windowshift);
+                else {
+                    window_lo = (window_lo >> 2) | ((window_hi & 3ULL) << 62);
+                    window_hi = (window_hi >> 2) | (new_rank << windowshift);
+                }
 
                 // the shape starts at text_pos + 1 - window_size + w_dist_right
                 for(int i = 0; i < no_shapes; i++) {
@@ -477,7 +482,7 @@ inline bool RSHash::extend_in_text(uint64_t &text_pos, uint64_t start, uint64_t 
             if(text_pos > start) {
                 const uint64_t new_rank = get_base(--text_pos);
                 window_hi = ((window_hi << 2) | (window_lo >> 62)) & windowmask.hi;
-                window_lo = (window_lo << 2) | new_rank;
+                window_lo = ((window_lo << 2) | new_rank) & windowmask.lo;
 
                 // the shape starts at text_pos + w_rev_dist_right
                 for(int i = 0; i < no_shapes; i++) {

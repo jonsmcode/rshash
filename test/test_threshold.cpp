@@ -264,7 +264,8 @@ struct Config {
     std::string name;
     uint8_t k;                      // k-mers (no shapes) only
     std::vector<uint64_t> shapes;   // empty: k-mers
-    uint8_t m1, m2, m3, t1, t2, t3;
+    uint8_t m1, m2, m3;
+    uint16_t t1, t2, t3;
 };
 
 struct Failure {
