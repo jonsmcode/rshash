@@ -142,6 +142,14 @@ selection differ, so the absolute numbers are not those of the message. Both C++
 | 200 *E. coli* | 31-mers | few | 57 | 56 | 32 |
 | 200 *E. coli* | four shapes | many | 1387 | 1341 | 1073 |
 | 200 *E. coli* | four shapes | few | 195 | 161 | 128 |
+| bacterial | 31-mers | many | 873 | 544 | 543 |
+| bacterial | 31-mers | few | 137 | 91 | 41 |
+| bacterial | four shapes | many | 2594 | 1637 | 1322 |
+| bacterial | four shapes | few | 1536 | 595 | 535 |
+
+e0d319a itself cannot build a correct index with shapes for texts beyond 2^32 bases (see Bugs fixed); its bacterial times
+are with the index of this branch. Bacterial index sizes and build times, this branch / Rust: 31-mers 27.3 / 24.7 GB, 32 / 29
+min; four shapes 79.3 / 75.4 GB, 75 / 75 min.
 
 Prefetching alone saves 8-10% of the locate time on human, 8-14% on kestrel, 6-9% (few hits) or nothing (many) on cod
 (measured with the filter that was removed later).
