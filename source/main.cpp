@@ -40,6 +40,7 @@ struct cmd_arguments {
     bool no_last_level{false};
     bool first{false};
     bool ll_always{false};
+    uint64_t max_hits{0};
     bool threads{true};
     uint64_t core_limit{3000};
     bool core_bitvectors{false};
@@ -67,6 +68,7 @@ void initialise_argument_parser(sharg::parser &parser, cmd_arguments &args)
     parser.add_flag(args.ht, sharg::config{.long_id = "ht", .description = "do not use hashtable on last level"});
     parser.add_flag(args.no_last_level, sharg::config{.long_id = "no-last-level", .description = "do not store the k-mers/shapes with frequent minimisers on all levels (no last level, not exact). locate with shapes and core lists (--core-limit > 0): only the core lists are kept, the shapes of the cores in the tables are dropped"});
     parser.add_flag(args.ll_always, sharg::config{.long_id = "ll-always", .description = "lookup/locate/bench: also look up the last level (hash table shapes) for the windows that are not found on the levels, not only for those whose kernel is frequent on all levels. a window is found if a shape matches at a text window with an infrequent kernel or a hash table shape at a text window with a frequent kernel"});
+    parser.add_option(args.max_hits, sharg::config{.long_id = "max-hits", .description = "locate: report no positions of a k-mer/shape window with more than this many, their position lists are not read (skipped windows still count as found); 0: no limit"});
     parser.add_flag(args.first, sharg::config{.long_id = "first", .description = "lookup: stop the search in a query at its first found k-mer/shape"});
     parser.add_option(args.threads, sharg::config{.long_id = "threads", .description = "build the last level with one thread per structure (2 per shape)"});
     parser.add_option(args.core_limit, sharg::config{.long_id = "core-limit", .description = "build with shapes: the cores (the part all shapes share) with frequent minimisers on all levels are stored with lists of their positions (without --loc: of their distinct flanks) if the list has at most this many entries, the shapes of the other cores in hash tables, or with --core-bitvectors in bitvectors (larger, but no list has to be scanned). 0: all shapes in hash tables"});
@@ -238,6 +240,9 @@ int main(int argc, char** argv)
             return -1;
         }
 
+        if(args.max_hits > 0)
+            index.set_max_hits(args.max_hits);
+
         std::cout << "locating...\n";
         uint64_t found_positions = 0;
         uint64_t found_kmers = 0;
@@ -261,6 +266,8 @@ int main(int argc, char** argv)
         std::cout << "num_reads = " << queries.size() << '\n';
         std::cout << "num_positive_kmers = " << found_kmers << " (" << (double) found_kmers/kmers*100 << "%)\n";
         std::cout << "num_positions = " << found_positions << '\n';
+        if(args.max_hits > 0)
+            std::cout << "num_skipped_kmers = " << index.no_skipped_windows() << '\n';
         std::cout << "time_per_kmer = " << ns_per_kmer << '\n';
         std::cout << "num_found_queries = " << found_queries << " (" << (double) found_queries/queries.size()*100 << "%)\n";
     }

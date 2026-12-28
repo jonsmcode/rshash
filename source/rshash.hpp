@@ -153,6 +153,8 @@ private:
     // the minimisers of the last level kernels on the deepest level (approximate): a kernel with another minimiser is
     // not in the text, the last level is not queried. empty for older indexes
     KeyFilter last_minimisers;
+    // see set_max_hits
+    uint64_t max_hits = ~uint64_t{0}, skipped_windows = 0;
     // not stored: bit b is set if a sequence starts or ends at a text position in [64b, 64b + 64)
     std::vector<uint64_t> boundary_blocks;
     // not stored: the bases all shapes compare (forward and reverse placements)
@@ -409,6 +411,10 @@ public:
     // shape matches at a text window whose kernel is infrequent on some level or a hash table shape matches at a text
     // window whose kernel is frequent on all levels (these text windows are disjoint, so locate counts both)
     void set_ll_always(bool always) { ll_always = always; }
+    // the streaming locate reports no positions for windows with more than max hits (they still count as found), their
+    // lists on the last level are not read
+    void set_max_hits(uint64_t max) { max_hits = max; }
+    uint64_t no_skipped_windows() const { return skipped_windows; }
     // other shapes for the last level hash tables than the shapes (before build): each is centred in the aligned
     // window of the shapes (k-mers: the k-mer), see centre_shape
     void set_ht_shapes(const std::vector<uint64_t> &values) {

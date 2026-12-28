@@ -174,10 +174,16 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
                     probes[no_found++] = probes[i];
                 }
             }
+            // the lists of a window with too many hits are not read (set_max_hits)
+            uint64_t hits = 0;
+            for(size_t i = 0; i < no_found; i++)
+                hits += probes[i].times * (lists[i].second - lists[i].first);
+            no_positions += hits;
+            if(hits > max_hits) [[unlikely]]
+                return true;
             for(size_t i = 0; i < no_found; i++) {
                 const auto [begin, end] = lists[i];
                 iterate_entries(map(probes[i]).values, begin, end); // positions.push_back(...)
-                no_positions += probes[i].times * (end - begin);
             }
             return no_found > 0;
         }
@@ -190,7 +196,8 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
             const auto values = map(probes[i]).find(probes[i].key);
             if(values.empty())
                 continue;
-            values.iterate(); // positions.push_back(...)
+            if(probes[i].times * values.size() <= max_hits)
+                values.iterate(); // positions.push_back(...)
             no_positions += probes[i].times * values.size();
             found = true;
         }
@@ -210,7 +217,8 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
             const auto read = offsetsi[probe.j].get_reader();
             const uint64_t shift = shapes.overlap - probe.dist;
             // the positions (of the kernel) are iterated over, but not reported
-            for(size_t o = p; o < q; o++) do_not_optimize(read(o) + shift); // positions.push_back(...)
+            if(probe.times * (q - p) <= max_hits)
+                for(size_t o = p; o < q; o++) do_not_optimize(read(o) + shift); // positions.push_back(...)
             no_positions += probe.times * (q - p);
             found = true;
         }
@@ -556,6 +564,17 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
     uint64_t absent_minimiser = ~uint64_t{0};   // the last minimiser that is not on the last level
     auto search = [&](const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const uint64_t bucket) {
         const uint64_t found_before = found_kmers;
+        // at the end of the window: none of its hits are kept if they are too many (set_max_hits)
+        struct Limit {
+            uint64_t &no_positions, &skipped;
+            const uint64_t before, max;
+            ~Limit() {
+                if(no_positions - before > max) [[unlikely]] {
+                    no_positions = before;
+                    skipped++;
+                }
+            }
+        } limit{no_positions, skipped_windows, no_positions, max_hits};
         const bool on_level = locate_on_levels<1, max_level, no_shapes, ahead>(levels, kernel, kernel_rev, window, active, bucket, positions, no_positions, found_kmers);
         if(!on_level && !ll_always) {
             // most kernels that are not in the text are recognised by their minimiser
