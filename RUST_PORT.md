@@ -26,7 +26,11 @@ The index format is that of e0d319a. Indexes with unique runs (`--shift`, below)
   0.60 ns per position). In a loop this short the order of the instructions decides.
 - **Core lists**: unmasked vector loads; the positions of eight entries are unpacked together (to be mentioned in the
   paper, as Rob notes for the Rust version).
-- **Shapes**: the bases common to all shapes are compared first.
+- **Shapes**: the bases common to all shapes are compared first; a matching window is checked for a sequence boundary once,
+  the single shapes only if there is one.
+- **Filter of the last level** (locate; `last_minimizers` in Rust): a window whose minimiser on the deepest level is not one
+  of a last level kernel skips the tables. The set (10 KB - 3.4 MB) is worked out when an index is loaded, not stored: 7 s
+  more for human 31-mers, below 1 s in the other cases measured. For 31-mers with hash tables and shapes with core lists.
 - One select and a scan for the next bit instead of two selects; buffers are reused by the queries of a thread; long
   Elias-Fano buckets are bisected with prefetching.
 - `streaming_locate1/2/3` are now one template (`streaming_locate_levels`).
@@ -71,6 +75,34 @@ runs, the Rust columns from an earlier run on the same reads:
 Worth it for reads that mostly match, slower for reads that mostly do not. On cod with many hits the time goes into the
 long lists of repeats. The runs add 0.1-0.6% to the index; finding them took 20 s to 10 min with 12 threads (longest:
 human, four shapes).
+
+## Last level filter and single bounds check (02596e1)
+
+Before (b48d20d), after, and Rust; datasets and parameters of `message.md` (see Measurements), median of 3, ns per window.
+The tables above and below are from before this change. The bacterial collection was not measured again.
+
+| dataset | query | hits | before | after | Rust |
+|---|---|---|---:|---:|---:|
+| human | 31-mers | many | 238 | 242 | 260 |
+| human | 31-mers | few | 77 | 37 | 30 |
+| human | four shapes | many | 951 | 934 | 895 |
+| human | four shapes | few | 239 | 220 | 235 |
+| kestrel | 31-mers | many | 92 | 90 | 93 |
+| kestrel | 31-mers | few | 38 | 31 | 27 |
+| kestrel | four shapes | many | 343 | 324 | 352 |
+| kestrel | four shapes | few | 166 | 157 | 174 |
+| cod | 31-mers | many | 3353 | 3351 | 4457 |
+| cod | 31-mers | few | 96 | 74 | 76 |
+| cod | four shapes | many | 7294 | 7261 | 8513 |
+| cod | four shapes | few | 291 | 278 | 299 |
+| transcripts | 31-mers | many | 92 | 78 | 81 |
+| transcripts | 31-mers | few | 48 | 31 | 32 |
+| transcripts | four shapes | many | 377 | 352 | 362 |
+| transcripts | four shapes | few | 157 | 134 | 141 |
+| 200 *E. coli* | 31-mers | many | 504 | 510 | 510 |
+| 200 *E. coli* | 31-mers | few | 54 | 32 | 31 |
+| 200 *E. coli* | four shapes | many | 1294 | 1033 | 1073 |
+| 200 *E. coli* | four shapes | few | 161 | 121 | 128 |
 
 ## Measurements
 
@@ -158,9 +190,6 @@ Prefetching alone saves 8-10% of the locate time on human, 8-14% on kestrel, 6-9
 
 - **Unitig/de Bruijn graph index**: a second index type; the program that loads the graph is not public.
 - **Locations of the hits** (`--output`, `--locations`): locate still only counts.
-- **Set of the minimisers of the last level kernels** (`last_minimizers`): was implemented and removed again to keep the
-  index simple. Kernels that are not in the text did not reach the last level: for reads with few hits it saved 5-10%
-  (four shapes, which have the core index) and 8-32% (31-mers) of the locate time, nothing for reads with many hits.
 - **Bit filter in front of the last level tables**, **loading vectors at their final size** (huge pages).
 - Even k, windows and shape counts beyond the C++ limits, `-t` only for shapes whose longest run is the kernel (D15).
 
