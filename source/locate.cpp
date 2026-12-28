@@ -674,9 +674,9 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
         mask128_t part[2] = {};
         const int64_t overlap = shapes.overlap, text_end = 32 * (int64_t) text.size() - 96;
 
-        // ahead: while windows are searched, few of them are prepared at a time: the windows after a shifted one will most
-        // likely be shifted, too
-        constexpr int64_t shift_block_size = 32;
+        // ahead: while windows are searched they are prepared in blocks, first of 8, then of 32 and 128 windows: after a
+        // match the windows will most likely be shifted, and what was prepared is not needed
+        int64_t shift_block_size = 8;
         int64_t block_begin = 0, block_end = 0;
         bool shifted = false;
 
@@ -687,6 +687,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
                     block_end = std::min(w + shift_block_size, no_windows);
                     block_left = block_right = 0;
                     prepare(block_end - block_begin);
+                    shift_block_size = std::min(4 * shift_block_size, block_size);
                 }
             }
             const bool prepared = ahead && w < block_end;
@@ -737,6 +738,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
                     if(run_unique && hits > 0) {
                         misses = 0;
                         shifted = true;
+                        shift_block_size = 8;
                         found_kmers++;
                         shifted_windows++;
                         do_not_optimize(position); // positions.push_back(...)
