@@ -12,7 +12,7 @@ based on `multishapes` e0d319a. Hit and position counts are those of e0d319a, ex
 | `--t1/--t2/--t3` cut to 8 bits | `--t1 256` became 0 |
 | levels without (frequent) minimisers, sequences shorter than k | crash of the build |
 
-The index format is that of e0d319a.
+The index format is that of e0d319a. Indexes with unique runs (`--shift`, below) have them appended at the end.
 
 ## Speedups
 
@@ -36,6 +36,41 @@ table (`test/hashtable.cpp`) and the Rust version read them one by one, so its t
 
 New option: `locate --max-hits N` reports no positions for windows with more than N hits; their lists in the tables are
 not read.
+
+## Shift (`locate --shift`)
+
+A text window is unique if locating it and its reverse complement finds nothing but the window itself. A query window
+that continues the match of the previous window in a run of unique windows is compared with the text and not searched:
+it has this one hit. The comparison covers the care bases of all placements of both orientations. Hits and positions are
+those of locate without `--shift`.
+
+    rshash build ... --loc --shift [--shift-threads n]      # or for an existing index: rshash unique -d index --shift-threads n
+    rshash locate --shift -d index -q reads.fq
+
+Not with `-t`, `--ht-shape`, `--no-last-level`, `--ll-always`. While nothing matches, the minimisers are worked out ahead in
+blocks of 8, 32 and then 128 windows (large first levels only).
+
+ns per window, datasets and parameters of `message.md` (see Measurements), median of 3. The two C++ columns are from the same
+runs, the Rust columns from an earlier run on the same reads:
+
+| genome | query | hits | C++ | C++ `--shift` | Rust | Rust `--shift` |
+|---|---|---|---:|---:|---:|---:|
+| human | 31-mers | many | 241 | 192 | 265 | 220 |
+| human | 31-mers | few | 77 | 96 | 31 | 46 |
+| human | four shapes | many | 946 | 661 | 895 | 625 |
+| human | four shapes | few | 239 | 251 | 233 | 245 |
+| kestrel | 31-mers | many | 93 | 52 | 92 | 57 |
+| kestrel | 31-mers | few | 38 | 45 | 27 | 43 |
+| kestrel | four shapes | many | 345 | 174 | 358 | 194 |
+| kestrel | four shapes | few | 165 | 174 | 175 | 190 |
+| cod | 31-mers | many | 3351 | 3329 | 4460 | 4442 |
+| cod | 31-mers | few | 95 | 108 | 76 | 97 |
+| cod | four shapes | many | 7289 | 7226 | 8513 | 8460 |
+| cod | four shapes | few | 290 | 302 | 297 | 313 |
+
+Worth it for reads that mostly match, slower for reads that mostly do not. On cod with many hits the time goes into the
+long lists of repeats. The runs add 0.1-0.6% to the index; finding them took 20 s to 10 min with 12 threads (longest:
+human, four shapes).
 
 ## Measurements
 
@@ -80,14 +115,40 @@ Streaming lookup (index without `--loc`):
 | kestrel | four shapes | many | 130 | 109 |
 | kestrel | four shapes | few | 257 | 226 |
 
+With the datasets and index sizes of `message.md` (locate; 31-mers: `--m1 19 --t1 128 --level 1`; the four shapes: m 15, 17,
+t 64, 128, level 2, `--core-limit 3000 --core-bitvectors`). The parameters were found by comparing index sizes with those
+in the message, the reads were chosen here (100,000 per set), and the CPU, gencode release (v48, 599 Mbp) and *E. coli*
+selection differ, so the absolute numbers are not those of the message. Both C++ versions read the same index:
+
+| dataset | query | hits | e0d319a | this branch | Rust |
+|---|---|---|---:|---:|---:|
+| human | 31-mers | many | 342 | 237 | 258 |
+| human | 31-mers | few | 101 | 74 | 30 |
+| human | four shapes | many | 1447 | 999 | 893 |
+| human | four shapes | few | 394 | 258 | 236 |
+| kestrel | 31-mers | many | 126 | 90 | 92 |
+| kestrel | 31-mers | few | 48 | 36 | 27 |
+| kestrel | four shapes | many | 601 | 378 | 351 |
+| kestrel | four shapes | few | 290 | 185 | 174 |
+| cod | 31-mers | many | 5159 | 3351 | 4457 |
+| cod | 31-mers | few | 134 | 94 | 76 |
+| cod | four shapes | many | 11059 | 7314 | 8512 |
+| cod | four shapes | few | 449 | 303 | 297 |
+| transcripts | 31-mers | many | 118 | 96 | 81 |
+| transcripts | 31-mers | few | 51 | 48 | 32 |
+| transcripts | four shapes | many | 500 | 390 | 361 |
+| transcripts | four shapes | few | 195 | 160 | 142 |
+| 200 *E. coli* | 31-mers | many | 579 | 532 | 509 |
+| 200 *E. coli* | 31-mers | few | 57 | 56 | 32 |
+| 200 *E. coli* | four shapes | many | 1387 | 1341 | 1073 |
+| 200 *E. coli* | four shapes | few | 195 | 161 | 128 |
+
 Prefetching alone saves 8-10% of the locate time on human, 8-14% on kestrel, 6-9% (few hits) or nothing (many) on cod
 (measured with the filter that was removed later).
 
 ## Not taken over
 
 - **Unitig/de Bruijn graph index**: a second index type; the program that loads the graph is not public.
-- **Shift closure** (`locate --shift`): windows that continue a match in a unique part of the text are not searched.
-  According to the notes 749 -> 520 ns for four shapes on human, but it does not help everywhere.
 - **Locations of the hits** (`--output`, `--locations`): locate still only counts.
 - **Set of the minimisers of the last level kernels** (`last_minimizers`): was implemented and removed again to keep the
   index simple. Kernels that are not in the text did not reach the last level: for reads with few hits it saved 5-10%
