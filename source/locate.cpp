@@ -16,21 +16,21 @@ void RSHash::initialise_locatefn_impl()
     switch (level) {
     case 1:
         streaming_locate_fn = ahead ? &RSHash::streaming_locate_levels<1, no_shapes, use_ht, true> : &RSHash::streaming_locate_levels<1, no_shapes, use_ht, false>;
-        shift_locate_fn     = &RSHash::streaming_locate_levels<1, no_shapes, use_ht, false, LocateMode::shift>;
+        shift_locate_fn     = ahead ? &RSHash::streaming_locate_levels<1, no_shapes, use_ht, true, LocateMode::shift> : &RSHash::streaming_locate_levels<1, no_shapes, use_ht, false, LocateMode::shift>;
         unique_locate_fn    = &RSHash::streaming_locate_levels<1, no_shapes, use_ht, false, LocateMode::unique>;
         locate_fn           = &RSHash::locate_kmers<1, no_shapes, use_ht>;
         break;
 
     case 2:
         streaming_locate_fn = ahead ? &RSHash::streaming_locate_levels<2, no_shapes, use_ht, true> : &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false>;
-        shift_locate_fn     = &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false, LocateMode::shift>;
+        shift_locate_fn     = ahead ? &RSHash::streaming_locate_levels<2, no_shapes, use_ht, true, LocateMode::shift> : &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false, LocateMode::shift>;
         unique_locate_fn    = &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false, LocateMode::unique>;
         locate_fn           = &RSHash::locate_kmers<2, no_shapes, use_ht>;
         break;
 
     case 3:
         streaming_locate_fn = ahead ? &RSHash::streaming_locate_levels<3, no_shapes, use_ht, true> : &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false>;
-        shift_locate_fn     = &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false, LocateMode::shift>;
+        shift_locate_fn     = ahead ? &RSHash::streaming_locate_levels<3, no_shapes, use_ht, true, LocateMode::shift> : &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false, LocateMode::shift>;
         unique_locate_fn    = &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false, LocateMode::unique>;
         locate_fn           = &RSHash::locate_kmers<3, no_shapes, use_ht>;
         break;
@@ -585,11 +585,12 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
 
     FirstHit first_hit;
     uint64_t window_hits = 0;   // of the window last searched
-    auto search = [&](const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const uint64_t bucket) {
+    // given: the minimiser of level 1 and its bucket were worked out ahead
+    auto search = [&]<bool given>(const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const uint64_t bucket) {
         const uint64_t found_before = found_kmers, positions_before = no_positions;
         FirstHit *const first = mode == LocateMode::shift ? &first_hit : nullptr;
         first_hit.found = false;
-        const bool on_level = locate_on_levels<1, max_level, no_shapes, ahead>(levels, kernel, kernel_rev, window, active, bucket, positions, no_positions, found_kmers, first);
+        const bool on_level = locate_on_levels<1, max_level, no_shapes, given>(levels, kernel, kernel_rev, window, active, bucket, positions, no_positions, found_kmers, first);
         // with ll_always the last level for the other windows as well: its text windows are not on the levels, so their
         // positions are added, but a window counts once
         if((!on_level || ll_always) &&
@@ -621,6 +622,44 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
             return ~uint64_t{0};
     };
 
+    // ahead: the next n windows, the lookups of their first level minimisers are prefetched
+    constexpr int64_t block_size = 128;
+    struct Prepared { QueryWindow window; uint64_t kernel, kernel_rev, minimiser, bucket; uint32_t left_position, right_position; };
+    std::array<Prepared, ahead ? block_size : 1> block;
+    uint64_t block_minimiser = 0;
+    size_t block_left = 0, block_right = 0;   // the first update finds the minimiser
+    auto prepare = [&](const int64_t n) {
+        for(int64_t i = 0; i < n; i++) {
+            add_base();
+            Prepared &p = block[i];
+            p.window = rolling;
+            kernel_of<no_shapes>(rolling, p.kernel, p.kernel_rev);
+            update_minimiser<1>(p.kernel, p.kernel_rev, block_minimiser, block_left, block_right);
+            p.minimiser = block_minimiser;
+            p.left_position = block_left;
+            p.right_position = block_right;
+        }
+        auto is_new = [&](const int64_t i) { return i == 0 || block[i].minimiser != block[i-1].minimiser; };
+        for(int64_t i = 0; i < n; i++)
+            if(is_new(i)) r1.prefetch(block[i].minimiser);
+        for(int64_t i = 0; i < n; i++)
+            if(is_new(i)) r1.prefetch_bucket(block[i].minimiser);
+        for(int64_t i = 0; i < n; i++) {
+            if(is_new(i)) {
+                block[i].bucket = r1.bucket(block[i].minimiser);
+                r1.prefetch_from(block[i].minimiser, block[i].bucket);
+            }
+            else
+                block[i].bucket = block[i-1].bucket;
+        }
+    };
+    auto search_prepared = [&](const int64_t w, const Prepared &p, const uint64_t active) {
+        levels[0].minimiser = p.minimiser;
+        levels[0].left_position = p.left_position;
+        levels[0].right_position = p.right_position;
+        search.template operator()<true>(w, p.window, p.kernel, p.kernel_rev, active, p.bucket);
+    };
+
     if constexpr (mode == LocateMode::shift) {
         // the text window of the last match moves along with the query: its start, its orientation, and the number of
         // windows since the query last matched it (then the text at the position continues in another way)
@@ -635,8 +674,26 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
         mask128_t part[2] = {};
         const int64_t overlap = shapes.overlap, text_end = 32 * (int64_t) text.size() - 96;
 
+        // ahead: while windows are searched, few of them are prepared at a time: the windows after a shifted one will most
+        // likely be shifted, too
+        constexpr int64_t shift_block_size = 32;
+        int64_t block_begin = 0, block_end = 0;
+        bool shifted = false;
+
         for(int64_t w = 0; w < no_windows; w++) {
-            add_base();
+            if constexpr (ahead) {
+                if(w >= block_end && !shifted) {
+                    block_begin = w;
+                    block_end = std::min(w + shift_block_size, no_windows);
+                    block_left = block_right = 0;
+                    prepare(block_end - block_begin);
+                }
+            }
+            const bool prepared = ahead && w < block_end;
+            if(!prepared)
+                add_base();
+            const QueryWindow window = prepared ? block[w - block_begin].window : rolling;
+            shifted = false;
             const uint64_t active = active_placements(w);
             if(!active) {
                 has_anchor = false;
@@ -664,8 +721,8 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
                     }
                     cover = part;
                 }
-                const uint64_t lo = get_word64(anchor) ^ (forward ? rolling.value : rolling.value_rev);
-                const uint64_t hi = size <= 32 ? 0 : get_word64(anchor + 32) ^ (forward ? rolling.value_hi : rolling.value_rev_hi);
+                const uint64_t lo = get_word64(anchor) ^ (forward ? window.value : window.value_rev);
+                const uint64_t hi = size <= 32 ? 0 : get_word64(anchor + 32) ^ (forward ? window.value_hi : window.value_rev_hi);
                 at_anchor = ((lo & cover[forward].lo) | (hi & cover[forward].hi)) == 0;
                 if(at_anchor) {
                     const uint64_t position = anchor + overlap;
@@ -679,6 +736,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
                     const uint64_t hits = no_shapes == 0 ? 1 : std::popcount(active & (forward ? 0x5555555555555555 : 0xAAAAAAAAAAAAAAAA));
                     if(run_unique && hits > 0) {
                         misses = 0;
+                        shifted = true;
                         found_kmers++;
                         shifted_windows++;
                         do_not_optimize(position); // positions.push_back(...)
@@ -694,9 +752,14 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
             }
 
             uint64_t kernel, kernel_rev;
-            kernel_of<no_shapes>(rolling, kernel, kernel_rev);
-            const QueryWindow window = rolling;
-            search(w, window, kernel, kernel_rev, active, 0);
+            kernel_of<no_shapes>(window, kernel, kernel_rev);
+            if(prepared) {
+                if constexpr (ahead)
+                    search_prepared(w, block[w - block_begin], active);
+                levels[0].rolling = true;   // for the next window, if it is not prepared
+            }
+            else
+                search.template operator()<false>(w, window, kernel, kernel_rev, active, 0);
 
             if(at_anchor)
                 misses = 0;
@@ -732,50 +795,17 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
             uint64_t kernel, kernel_rev;
             kernel_of<no_shapes>(rolling, kernel, kernel_rev);
             const QueryWindow window = rolling;
-            search(w, window, kernel, kernel_rev, active, 0);
+            search.template operator()<false>(w, window, kernel, kernel_rev, active, 0);
         }
     }
     else {
-        constexpr int64_t block_size = 128;
-        struct Prepared { QueryWindow window; uint64_t kernel, kernel_rev, minimiser, bucket; uint32_t left_position, right_position; };
-        Prepared block[block_size];
-        uint64_t minimiser = 0;
-        size_t left_position = 0, right_position = 0;   // the first update finds the minimiser
-
         for(int64_t begin = 0; begin < no_windows; begin += block_size) {
             const int64_t n = std::min(block_size, no_windows - begin);
-            for(int64_t i = 0; i < n; i++) {
-                add_base();
-                Prepared &p = block[i];
-                p.window = rolling;
-                kernel_of<no_shapes>(rolling, p.kernel, p.kernel_rev);
-                update_minimiser<1>(p.kernel, p.kernel_rev, minimiser, left_position, right_position);
-                p.minimiser = minimiser;
-                p.left_position = left_position;
-                p.right_position = right_position;
-            }
-            auto is_new = [&](const int64_t i) { return i == 0 || block[i].minimiser != block[i-1].minimiser; };
-            for(int64_t i = 0; i < n; i++)
-                if(is_new(i)) r1.prefetch(block[i].minimiser);
-            for(int64_t i = 0; i < n; i++)
-                if(is_new(i)) r1.prefetch_bucket(block[i].minimiser);
-            for(int64_t i = 0; i < n; i++) {
-                if(is_new(i)) {
-                    block[i].bucket = r1.bucket(block[i].minimiser);
-                    r1.prefetch_from(block[i].minimiser, block[i].bucket);
-                }
-                else
-                    block[i].bucket = block[i-1].bucket;
-            }
+            prepare(n);
             for(int64_t i = 0; i < n; i++) {
                 const uint64_t active = active_placements(begin + i);
-                if(!active)
-                    continue;
-                const Prepared &p = block[i];
-                levels[0].minimiser = p.minimiser;
-                levels[0].left_position = p.left_position;
-                levels[0].right_position = p.right_position;
-                search(begin + i, p.window, p.kernel, p.kernel_rev, active, p.bucket);
+                if(active)
+                    search_prepared(begin + i, block[i], active);
             }
         }
     }

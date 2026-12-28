@@ -417,6 +417,8 @@ int main(int argc, char **argv)
                 index.build_unique_runs(2);
                 index.save(index_file);
                 index = RSHash();
+                // every other configuration with the minimisers worked out ahead, as for a large first level
+                if (total_runs % 2 == 0) index.set_prefetch_min_bits(0);
                 index.load(index_file);
             }
             std::cout.rdbuf(cout_buf);

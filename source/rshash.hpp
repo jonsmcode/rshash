@@ -182,7 +182,7 @@ private:
     mask128_t common_mask{0, 0}, common_mask_rev{0, 0};
     // size in bits of r1 from which the locate works out the minimisers of a query ahead and prefetches them: r1 does
     // not fit into the cache
-    static constexpr uint64_t prefetch_min_bits = uint64_t{1} << 29;
+    uint64_t prefetch_min_bits = uint64_t{1} << 29;
     void initialise_shift();
     using StreamingLookupFn = bool (RSHash::*)(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
     using LookupFn = uint64_t (RSHash::*)(const std::vector<mask128_t> &);
@@ -431,6 +431,8 @@ public:
     // window that is not found on the levels, e.g. a window whose kernel has a mismatch. a window is then found if a
     // shape matches at a text window whose kernel is infrequent on some level or a hash table shape matches at a text
     // window whose kernel is frequent on all levels (these text windows are disjoint, so locate counts both)
+    // also prefetch for smaller first levels (before load, for tests)
+    void set_prefetch_min_bits(uint64_t bits) { prefetch_min_bits = bits; }
     void set_ll_always(bool always) { ll_always = always; }
     // the streaming locate reports no positions for windows with more than max hits (they still count as found), their
     // lists on the last level are not read
