@@ -111,6 +111,12 @@ struct FlatMap {
         return index.size();
     }
 
+    template <typename F>
+    void for_each_key(F &&f) const {
+        for (const auto &entry : index)
+            f(entry.first);
+    }
+
     // from pairs sorted by sort_unique: every key is hashed once, the values are copied in order
     // encode(pair) returns the entry of the pair, it has width bits
     template <typename Encode>

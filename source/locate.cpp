@@ -302,26 +302,32 @@ inline uint64_t RSHash::match_window(const uint64_t window_lo, const uint64_t wi
 {
     if constexpr (no_shapes > 0) {
         uint64_t matches = 0;
-        // most windows differ in the bases all shapes compare (at least the kernel).
-        // the shape (not the whole window) has to lie within one sequence
-        if(fwd) {
-            const uint64_t lo = window_lo ^ query.value, hi = window_hi ^ query.value_hi;
-            if(((lo & common_mask.lo) | (hi & common_mask.hi)) == 0)
-                for(int j = 0; j < no_shapes; ++j) {
-                    const Shape64 &shape = shapes.shapes[j];
-                    matches += ((lo & shape.w_mask.lo) | (hi & shape.w_mask.hi)) == 0 && ((active >> (2*j)) & 1) &&
-                               in_sequence(window_pos + shape.w_dist_right, shape.length);
-                }
-        }
-        if(rc) {
-            const uint64_t lo = window_lo ^ query.value_rev, hi = window_hi ^ query.value_rev_hi;
-            if(((lo & common_mask_rev.lo) | (hi & common_mask_rev.hi)) == 0)
-                for(int j = 0; j < no_shapes; ++j) {
-                    const Shape64 &shape = shapes.shapes[j];
-                    matches += ((lo & shape.w_mask_rev.lo) | (hi & shape.w_mask_rev.hi)) == 0 && ((active >> (2*j + 1)) & 1) &&
-                               in_sequence(window_pos + shape.w_rev_dist_right, shape.length);
-                }
-        }
+        // most windows differ in the bases all shapes compare (at least the kernel). every matching shape has to lie
+        // within one sequence: checked once for the whole window, and for the single shapes only if it does not
+        auto check = [&](const uint64_t lo, const uint64_t hi, const mask128_t &common, const int o) {
+            if(((lo & common.lo) | (hi & common.hi)) != 0)
+                return;
+            uint64_t m = 0;
+            for(int j = 0; j < no_shapes; ++j) {
+                const mask128_t &mask = o ? shapes.shapes[j].w_mask_rev : shapes.shapes[j].w_mask;
+                m |= uint64_t{((lo & mask.lo) | (hi & mask.hi)) == 0} << j;
+            }
+            m &= _pext_u64(active >> o, 0x5555555555555555);
+            if(!m)
+                return;
+            if(in_sequence(window_pos, window_size)) [[likely]] {
+                matches += std::popcount(m);
+                return;
+            }
+            for(; m; m &= m - 1) {
+                const Shape64 &shape = shapes.shapes[std::countr_zero(m)];
+                matches += in_sequence(window_pos + (o ? shape.w_rev_dist_right : shape.w_dist_right), shape.length);
+            }
+        };
+        if(fwd)
+            check(window_lo ^ query.value, window_hi ^ query.value_hi, common_mask, 0);
+        if(rc)
+            check(window_lo ^ query.value_rev, window_hi ^ query.value_rev_hi, common_mask_rev, 1);
         return matches;
     }
     else
@@ -496,7 +502,11 @@ inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel,
             c.current_pos = c.minimiser;
         }
         else
+        {
             c.current_neg = c.minimiser;
+            if constexpr (l == max_level)
+                c.on_last_level = !filter_last_level || last_minimisers.contains(c.minimiser);
+        }
     }
     if(on_level) {
         for(int i = l; i < max_level; i++)
@@ -593,7 +603,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
         const bool on_level = locate_on_levels<1, max_level, no_shapes, given>(levels, kernel, kernel_rev, window, active, bucket, positions, no_positions, found_kmers, first);
         // with ll_always the last level for the other windows as well: its text windows are not on the levels, so their
         // positions are added, but a window counts once
-        if((!on_level || ll_always) &&
+        if((ll_always || (!on_level && levels[max_level - 1].on_last_level)) &&
            locate_last_level<no_shapes, use_ht>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, positions, no_positions, active, first) &&
            found_kmers == found_before)
             found_kmers++;
@@ -847,6 +857,51 @@ void RSHash::initialise_shift()
             for(const int f : {0, 1})
                 shift_cover[f] = {shift_cover[f].lo | placement_cover[s][f].lo, shift_cover[f].hi | placement_cover[s][f].hi};
     }
+}
+
+
+template<int l>
+void RSHash::find_last_minimisers()
+{
+    std::vector<uint64_t> minimisers;
+    auto sort_unique = [&]() {
+        std::sort(minimisers.begin(), minimisers.end());
+        minimisers.erase(std::unique(minimisers.begin(), minimisers.end()), minimisers.end());
+    };
+    size_t limit = size_t{1} << 22;
+    auto add = [&](const uint64_t kernel) {
+        size_t left, right;
+        minimisers.push_back(find_minimiser<l>(kernel, crc(kernel, k), left, right));
+        // kernels in repeats share few minimisers
+        if(minimisers.size() >= limit) {
+            sort_unique();
+            limit = std::max(limit, 2 * minimisers.size());
+        }
+    };
+    if(number_shapes == 0)
+        canonical_maps[0].for_each_key(add);
+    else
+        core_map.for_each_core(add);
+    sort_unique();
+
+    const uint64_t m = l == 1 ? m1 : l == 2 ? m2 : m3;
+    // an empty set gets a universe of size 1, it would be stored as a bitmap of the universe
+    last_minimisers = sux::bits::EliasFano<sux::util::AllocType::MALLOC>(minimisers, minimisers.empty() ? 1 : uint64_t{1} << (2*m));
+}
+
+
+void RSHash::initialise_last_level_filter()
+{
+    // all kernels of the last level have to be known: the k-mers of the hash table or the cores
+    filter_last_level = use_ht && !custom_ll_shapes && (number_shapes == 0 ? !canonical_maps.empty() : core_lists);
+    if(!filter_last_level)
+        return;
+    if(level == 1)
+        find_last_minimisers<1>();
+    else if(level == 2)
+        find_last_minimisers<2>();
+    else
+        find_last_minimisers<3>();
 }
 
 

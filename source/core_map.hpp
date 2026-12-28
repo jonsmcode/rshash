@@ -101,6 +101,21 @@ struct CoreMap {
         return starts - 1 + table_cores.size();
     }
 
+    // all cores, those with a list and those in the tables
+    template <typename F>
+    void for_each_core(F &&f)
+    {
+        if(!bitvector_index) {
+            for(const auto &entry : index)
+                f(entry.first);
+            return;
+        }
+        for(uint64_t i = 0, lists = no_cores() - table_cores.size(); i < lists; i++)
+            f(list_cores.select(i));
+        for(const uint64_t core : table_cores)
+            f(core);
+    }
+
     void initialise_select()
     {
         list_starts_select = sux::bits::SimpleSelect<sux::util::AllocType::MALLOC>(list_starts.data(), list_starts.size() * 64, 3);

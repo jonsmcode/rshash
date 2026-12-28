@@ -184,6 +184,13 @@ private:
     // not fit into the cache
     uint64_t prefetch_min_bits = uint64_t{1} << 29;
     void initialise_shift();
+    // locate: the minimisers (of the deepest level) of the kernels on the last level, worked out when loading. a kernel
+    // with another minimiser is not in the text, its lookup in the tables is skipped
+    sux::bits::EliasFano<sux::util::AllocType::MALLOC> last_minimisers{std::vector<uint64_t>{}, 1};
+    bool filter_last_level = false;
+    void initialise_last_level_filter();
+    template<int l>
+    void find_last_minimisers();
     using StreamingLookupFn = bool (RSHash::*)(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
     using LookupFn = uint64_t (RSHash::*)(const std::vector<mask128_t> &);
     StreamingLookupFn streaming_lookup_fn = nullptr;
@@ -270,6 +277,7 @@ private:
         size_t left_position = 0, right_position = 0;
         bool rolling = false;
         uint64_t current_pos = ~uint64_t{0}, current_neg = ~uint64_t{0};
+        bool on_last_level = true;   // last level of the cascade: current_neg is in last_minimisers
         size_t no_minimiser = 0;
         uint64_t *offsets = nullptr, *buffer = nullptr;
     };

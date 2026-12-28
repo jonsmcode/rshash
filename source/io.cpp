@@ -257,9 +257,11 @@ int RSHash::load(const std::filesystem::path &filepath) {
         si_select[i] = sux::bits::SimpleSelect(reinterpret_cast<uint64_t*>(si[i].data()), si[i].size(), 3);
 
     initialise_lookupfn();
-    if(loc)
+    if(loc) {
         initialise_locatefn();
         initialise_shift();
+        initialise_last_level_filter();
+    }
     
     std::cout << "loaded index...\n";
 
