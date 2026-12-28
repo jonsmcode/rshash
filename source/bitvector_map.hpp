@@ -70,9 +70,13 @@ struct BitvectorMap {
         if (key == max_key ? !has_max_key : !r.contains(key, rank))
             return false;
         begin = s_select.select(rank);
-        end = s_select.select(rank + 1);
+        end = next_one(s.data(), begin + 1);
         return true;
     }
+
+    // two hints that find(key) is asked soon, the second one once the first has had time to load
+    void prefetch(const uint64_t key) const { r.prefetch(key); }
+    void prefetch_bucket(const uint64_t key) const { r.prefetch_bucket(key); }
 
     bool contains(const uint64_t key) {
         return key == max_key ? has_max_key : r.contains(key);

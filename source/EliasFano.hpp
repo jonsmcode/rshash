@@ -30,7 +30,7 @@
 
 #include <sux/bits/Rank.hpp>
 #include <sux/bits/SimpleSelectHalf.hpp>
-#include <sux/bits/SimpleSelectZeroHalf.hpp>
+#include "SimpleSelectZeroHalf.hpp"
 #include <cstdint>
 #include <vector>
 #include <cereal/types/vector.hpp>
@@ -91,6 +91,10 @@ template <util::AllocType AT = util::AllocType::MALLOC> class EliasFano : public
 			bits[end_word] &= -(1ULL << (width - 64 + start_bit));
 			bits[end_word] |= value >> (64 - start_bit);
 		}
+	}
+
+	void prefetch_lower(const uint64_t rank) const {
+		_mm_prefetch(reinterpret_cast<const char *>(&lower_bits + rank * l / 64), _MM_HINT_T0);
 	}
 
   public:
@@ -320,142 +324,88 @@ template <util::AllocType AT = util::AllocType::MALLOC> class EliasFano : public
 #endif
 	}
 
-	bool contains(const uint64_t x)
-	{
-    	if (num_ones == 0)
-        	return false;
-    	if (x >= num_bits)
-        	return false;
+	/** No bucket: contains_from() finds nothing. */
+	static constexpr uint64_t no_bucket = ~uint64_t{0};
 
-    	const uint64_t x_upper = x >> l;
-    	const uint64_t x_lower = x & lower_l_bits_mask;
+	/** First of two hints that contains(x) is asked soon: the select inventory. */
+	void prefetch(const uint64_t x) const {
+		if (num_ones != 0 && x < num_bits) selectz_upper.prefetch(x >> l);
+	}
 
-    	const int64_t end_pos = selectz_upper.selectZero(x_upper);
-    	const uint64_t bucket_end = end_pos - x_upper;
+	/** Second hint, once the first has had time to load: the upper and the lower bits. */
+	void prefetch_bucket(const uint64_t x) const {
+		if (num_ones == 0 || x >= num_bits) return;
+		const uint64_t x_upper = x >> l;
+		const uint64_t start = selectz_upper.prefetch_bits(x_upper);
+		prefetch_lower(start > x_upper ? start - x_upper : 0);
+	}
 
-    	constexpr uint64_t LINEAR_THRESHOLD = 8;
+	/** First half of contains(x, rank): the end of the bucket of x in the upper bits. */
+	uint64_t bucket(const uint64_t x) {
+		if (num_ones == 0 || x >= num_bits) return no_bucket;
+		return selectz_upper.selectZero(x >> l);
+	}
 
-    	uint64_t rank = bucket_end;
-    	uint64_t rank_times_l = rank * l;
-    	int64_t pos = end_pos;
+	/** Hint that contains_from(x, end_pos, rank) is asked soon. */
+	void prefetch_from(const uint64_t x, const uint64_t end_pos) const {
+		if (end_pos == no_bucket) return;
+		const uint64_t rank = end_pos - (x >> l);
+		prefetch_lower(rank > 0 ? rank - 1 : 0);
+	}
 
-    	for (uint64_t scanned = 0; scanned < LINEAR_THRESHOLD; ++scanned) {
-        	if (rank == 0)
-            	break;
+	/** Second half of contains(x, rank_out), end_pos is bucket(x). A bucket is scanned from its end; long ones (keys of
+	 * repeats share their upper bits) are bisected. rank_out is only set if x is found. */
+	bool contains_from(const uint64_t x, const uint64_t end_pos, uint64_t &rank_out) {
+		if (end_pos == no_bucket) return false;
+		const uint64_t x_upper = x >> l;
+		const uint64_t x_lower = x & lower_l_bits_mask;
 
-        	--rank;
-        	rank_times_l -= l;
-        	--pos;
+		constexpr uint64_t LINEAR_THRESHOLD = 8;
+		uint64_t rank = end_pos - x_upper;
+		uint64_t rank_times_l = rank * l;
+		uint64_t pos = end_pos;
 
-        	if (!(upper_bits[pos >> 6] & (1ULL << (pos & 63))))
-            	return false;
+		for (uint64_t scanned = 0; scanned < LINEAR_THRESHOLD; ++scanned) {
+			if (rank == 0) return false;
+			--rank;
+			rank_times_l -= l;
+			--pos;
+			if (!(upper_bits[pos >> 6] & (1ULL << (pos & 63)))) return false;
 
-        	const uint64_t lower = get_bits(lower_bits, rank_times_l, l);
-        	if (lower == x_lower)
-            	return true;
-        	if (lower < x_lower)
-            	return false;
-    	}
+			const uint64_t lower = get_bits(lower_bits, rank_times_l, l);
+			if (lower == x_lower) {
+				rank_out = rank;
+				return true;
+			}
+			if (lower < x_lower) return false;
+		}
 
-    	uint64_t bucket_begin;
-    	if (x_upper == 0) {
-        	bucket_begin = 0;
-    	}
-    	else {
-        	const int64_t prev_end_pos = selectz_upper.selectZero(x_upper - 1);
-        	bucket_begin = prev_end_pos - (x_upper - 1);
-    	}
+		uint64_t lo = x_upper == 0 ? 0 : selectz_upper.selectZero(x_upper - 1) - (x_upper - 1);
+		uint64_t hi = rank;
+		while (lo < hi) {
+			// three steps at a time: the seven values they can read are asked for together
+			const uint64_t n = hi - lo;
+			if (n > 64)
+				for (uint64_t i = 1; i < 8; i++) prefetch_lower(lo + n * i / 8);
+			for (int step = 0; step < 3 && lo < hi; step++) {
+				const uint64_t mid = lo + ((hi - lo) >> 1);
+				if (get_bits(lower_bits, mid * l, l) < x_lower)
+					lo = mid + 1;
+				else
+					hi = mid;
+			}
+		}
+		if (lo == rank || get_bits(lower_bits, lo * l, l) != x_lower) return false;
+		rank_out = lo;
+		return true;
+	}
 
-    	uint64_t lo = bucket_begin;
-    	uint64_t hi = rank;
+	bool contains(const uint64_t x, uint64_t &rank_out) { return contains_from(x, bucket(x), rank_out); }
 
-    	while (lo < hi) {
-        	const uint64_t mid = lo + ((hi - lo) >> 1);
-        	const uint64_t lower = get_bits(lower_bits, mid * l, l);
-        	if (lower < x_lower)
-            	lo = mid + 1;
-        	else
-            	hi = mid;
-    	}
-
-    	if (lo == rank)
-        	return false;
-
-    	return get_bits(lower_bits, lo * l, l) == x_lower;
-}
-
-	bool contains(const uint64_t x, uint64_t& rank_out)
-	{
-    	if (num_ones == 0)
-        	return false;
-    	if (x >= num_bits)
-        	return false;
-
-    	const uint64_t x_upper = x >> l;
-    	const uint64_t x_lower = x & lower_l_bits_mask;
-
-    	const int64_t end_pos = selectz_upper.selectZero(x_upper);
-    	const uint64_t bucket_end = end_pos - x_upper;
-
-    	constexpr uint64_t LINEAR_THRESHOLD = 8;
-
-    	uint64_t rank = bucket_end;
-    	uint64_t rank_times_l = rank * l;
-    	int64_t pos = end_pos;
-
-    	for (uint64_t scanned = 0; scanned < LINEAR_THRESHOLD; ++scanned) {
-        	if (rank == 0)
-            	break;
-
-        	--rank;
-        	rank_times_l -= l;
-        	--pos;
-
-        	if (!(upper_bits[pos >> 6] & (1ULL << (pos & 63)))) {
-            	rank_out = rank + 1;
-            	return false;
-        	}
-
-        	const uint64_t lower = get_bits(lower_bits, rank_times_l, l);
-        	if (lower == x_lower) {
-            	rank_out = rank;
-            	return true;
-        	}
-        	if (lower < x_lower) {
-            	rank_out = rank + 1;
-            	return false;
-        	}
-    	}
-
-    	uint64_t bucket_begin;
-    	if (x_upper == 0) {
-        	bucket_begin = 0;
-    	}
-    	else {
-        	const int64_t prev_end_pos = selectz_upper.selectZero(x_upper - 1);
-        	bucket_begin = prev_end_pos - (x_upper - 1);
-    	}
-
-    	uint64_t lo = bucket_begin;
-    	uint64_t hi = rank;
-
-    	while (lo < hi) {
-        	const uint64_t mid = lo + ((hi - lo) >> 1);
-        	const uint64_t lower = get_bits(lower_bits, mid * l, l);
-        	if (lower < x_lower)
-            	lo = mid + 1;
-        	else
-            	hi = mid;
-    	}
-
-    	rank_out = lo;
-    	if (lo == rank)
-        	return false;
-
-    	return get_bits(lower_bits, lo * l, l) == x_lower;
-}
-
-
+	bool contains(const uint64_t x) {
+		uint64_t rank;
+		return contains(x, rank);
+	}
 
 	size_t select(const uint64_t rank) {
 #ifdef DEBUG

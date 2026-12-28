@@ -948,6 +948,27 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
 }
 
 
+// the minimisers of the kernels of the frequent super-k-mers on the deepest level (see last_minimisers)
+void RSHash::fill_last_minimisers(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& input,
+    const std::vector<SkmerInfo> &freq_skmers)
+{
+    const uint64_t m = level == 1 ? m1 : level == 2 ? m2 : m3;
+    const uint64_t seed = level == 1 ? seed1 : level == 2 ? seed2 : seed3;
+    std::vector<uint64_t> minimisers;
+    for(const auto &skmer : freq_skmers) {
+        auto sequence = input[skmer.seq_id] | std::views::drop(skmer.start) | std::views::take(skmer.end - skmer.start);
+        for(auto &&minimiser : sequence | rshash::views::xor_minimiser_and_skmer_positions({.minimiser_size = m, .window_size = k, .seed = seed}))
+            minimisers.push_back(minimiser.minimiser_value);
+    }
+    std::ranges::sort(minimisers);
+    minimisers.erase(std::unique(minimisers.begin(), minimisers.end()), minimisers.end());
+    last_minimisers.initialise(minimisers.size(), 12);
+    for(const uint64_t minimiser : minimisers)
+        last_minimisers.insert(minimiser);
+    std::cout << "last level minimisers: " << minimisers.size() << "\n";
+}
+
+
 void print_freq_skmers(
     const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>> & input,
     const std::vector<SkmerInfo> & freq_skmers)
@@ -1067,6 +1088,8 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
 
     std::cout << (store_last_level ? "build last level...\n" : "no last level, dropped...\n") << freq_kmers << " frequent kmers\n";
     last_level(input, freq_skmers);
+    if(store_last_level || core_lists)
+        fill_last_minimisers(input, freq_skmers);
 
     print_info();
 }

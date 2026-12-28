@@ -248,6 +248,29 @@ struct compact_vector {
         return (*(reinterpret_cast<uint64_t const*>(ptr + (i >> 3))) >> (i & 7)) & m_mask;
     }
 
+    // access() with the address, width and mask of the vector in local variables. through the vector they are loaded
+    // again for every entry in a loop with do_not_optimize(), which counts as a change of the memory
+    struct reader {
+        const char* data;
+        uint64_t width, mask;
+
+        inline uint64_t operator()(const uint64_t pos) const {
+            const uint64_t i = pos * width;
+            uint64_t word;
+            __builtin_memcpy(&word, data + (i >> 3), sizeof(word));
+            return (word >> (i & 7)) & mask;
+        }
+    };
+
+    reader get_reader() const {
+        return {reinterpret_cast<const char*>(m_bits.data()), m_width, m_mask};
+    }
+
+    // hint that the entries from pos on are read soon
+    inline void prefetch(const uint64_t pos) const {
+        __builtin_prefetch(reinterpret_cast<const char*>(m_bits.data()) + (pos * m_width >> 3));
+    }
+
     uint64_t back() const {
         return operator[](size() - 1);
     }

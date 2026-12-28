@@ -36,12 +36,12 @@ static inline mask128_t mirror_mask(const mask128_t &mask, const unsigned length
 // reads 8 consecutive entries of a compact vector (width <= 57) at once. every 8th entry has the same bit offset within
 // its byte, so the shuffle is computed once for the entries first, first + 8, ...
 struct Unpack8 {
-    const char *data;
+    const char *data, *data_end;
     uint64_t width;
     __m512i bytes, shifts, mask;
 
     Unpack8(const bits::compact_vector &vector, const uint64_t first)
-        : data(reinterpret_cast<const char*>(vector.bits().data())), width(vector.width())
+        : data(reinterpret_cast<const char*>(vector.bits().data())), data_end(data + 8 * vector.bits().size()), width(vector.width())
     {
         const __m512i bits = _mm512_add_epi64(_mm512_set1_epi64((first * width) & 7),
             _mm512_mullo_epi64(_mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0), _mm512_set1_epi64(width)));
@@ -52,10 +52,13 @@ struct Unpack8 {
         mask = _mm512_set1_epi64((uint64_t{1} << width) - 1);
     }
 
-    // the entries [j, j + n), 1 <= n <= 8. reads the same bytes as compact_vector::access
+    // the entries [j, j + n), 1 <= n <= 8 (the others are undefined). a masked load costs as much as the comparison of
+    // eight entries, so it is only used at the end of the vector
     __m512i load(const uint64_t j, const uint64_t n) const
     {
         const uint64_t bit = j * width;
+        if(data + (bit >> 3) + 64 <= data_end) [[likely]]
+            return _mm512_and_si512(_mm512_srlv_epi64(_mm512_permutexvar_epi8(bytes, _mm512_loadu_si512(data + (bit >> 3))), shifts), mask);
         const unsigned no_bytes = ((bit & 7) + (n - 1) * width) / 8 + 8;
         const __m512i x = _mm512_maskz_loadu_epi8(_bzhi_u64(~uint64_t{0}, no_bytes), data + (bit >> 3));
         return _mm512_and_si512(_mm512_srlv_epi64(_mm512_permutexvar_epi8(bytes, x), shifts), mask);
@@ -144,7 +147,7 @@ struct CoreMap {
             uint64_t rank;
             if(list_cores.contains(core, rank)) {
                 offset = list_starts_select.select(rank);
-                end = list_starts_select.select(rank + 1);
+                end = next_one(list_starts.data(), offset + 1);
                 return Result::found;
             }
             return table_cores.contains(core) ? Result::in_tables : Result::absent;
@@ -220,6 +223,9 @@ struct CoreMap {
         if(const Result result = find(std::min(core, core_rc), offset, end); result != Result::found)
             return result;
 
+        left.prefetch(offset);
+        right.prefetch(offset);
+
         const int o = core > core_rc;
         const mask128_t &canonical = o ? window_rc : window;
         // all test bits are set in the query
@@ -242,6 +248,9 @@ struct CoreMap {
         uint64_t matches = 0;
 #ifdef CORE_MAP_AVX512
         const Unpack8 unpack_left(left, offset), unpack_right(right, offset);
+        // the entries of eight positions are unpacked together as well, then the matching ones are iterated over
+        const Unpack8 unpack_positions = first ? unpack_left : Unpack8(positions, offset);
+        alignas(64) uint64_t entries[8];
         for(uint64_t j = offset; j < end; j += 8) {
             const uint64_t size = std::min<uint64_t>(8, end - j);
             const __mmask8 valid = 0xFF >> (8 - size);
@@ -259,8 +268,11 @@ struct CoreMap {
                 if(any)
                     return Result::found;
             }
-            for(; any; any &= any - 1)
-                do_not_optimize(positions.access(j + std::countr_zero(any))); // entry of the core, positions.push_back(...)
+            if(any) {
+                _mm512_store_si512(entries, unpack_positions.load(j, size));
+                for(; any; any &= any - 1)
+                    do_not_optimize(entries[std::countr_zero(any)]); // entry of the core, positions.push_back(...)
+            }
         }
 #else
         for(uint64_t j = offset; j < end; j++) {

@@ -54,10 +54,10 @@ struct FlatMap {
     // no loop-carried state), which is faster than the sequential enumerator of the compact vector
     struct Span {
         struct iterator {
-            bits::compact_vector const* values_;
+            bits::compact_vector::reader values_;
             uint64_t i_;
 
-            uint64_t operator*() const { return values_->access(i_); }
+            uint64_t operator*() const { return values_(i_); }
             iterator& operator++() { ++i_; return *this; }
             bool operator==(iterator const& other) const { return i_ == other.i_; }
             bool operator!=(iterator const& other) const { return i_ != other.i_; }
@@ -69,8 +69,9 @@ struct FlatMap {
 
         bool empty() const { return len_ == 0; }
         size_t size() const { return len_; }
-        iterator begin() const { return {values_, start_}; }
-        iterator end() const { return {values_, start_ + len_}; }
+        iterator begin() const { return {values_->get_reader(), start_}; }
+        iterator end() const { return {values_->get_reader(), start_ + len_}; }
+        void prefetch() const { if(len_ > 0) values_->prefetch(start_); }
     };
 #endif
 
@@ -90,6 +91,10 @@ struct FlatMap {
 #else
         return {&values, e.offset, e.size};
 #endif
+    }
+
+    void prefetch(Key key) const {
+        index.prefetch(key);
     }
 
     bool contains(Key key) const {

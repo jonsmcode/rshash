@@ -50,11 +50,22 @@ void RSHash::initialise_lookupfn_dispatch()
     }
 }
 
+void RSHash::initialise_boundary_blocks()
+{
+    boundary_blocks.assign((endpoints.size() >> 12) + 1, 0);
+    const uint64_t no_endpoints = endpoints.rank(endpoints.size());
+    for(uint64_t i = 0; i < no_endpoints; i++) {
+        const uint64_t b = endpoints.select(i) >> 6;
+        boundary_blocks[b >> 6] |= uint64_t{1} << (b & 63);
+    }
+}
+
 void RSHash::initialise_lookupfn()
 {
     // the placements of the hash table shapes are scanned as well (custom_ll_shapes)
     if(number_shapes > 0)
         borders = shape_borders(shapes, custom_ll_shapes ? ll_shapes : std::vector<Shape64>{});
+    initialise_boundary_blocks();
 
     switch (number_shapes) {
     case 0:

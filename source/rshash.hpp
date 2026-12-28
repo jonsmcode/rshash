@@ -12,6 +12,7 @@
 #include "flat_map.hpp"
 #include "core_map.hpp"
 #include "bitvector_map.hpp"
+#include "key_filter.hpp"
 
 using namespace seqan3::literals;
 using namespace seqan3::contrib::sdsl;
@@ -149,6 +150,16 @@ private:
     std::vector<bits::compact_vector> offsetsi;
     sux::bits::EliasFano<sux::util::AllocType::MALLOC> endpoints;
     std::vector<uint64_t> text;
+    // the minimisers of the last level kernels on the deepest level (approximate): a kernel with another minimiser is
+    // not in the text, the last level is not queried. empty for older indexes
+    KeyFilter last_minimisers;
+    // not stored: bit b is set if a sequence starts or ends at a text position in [64b, 64b + 64)
+    std::vector<uint64_t> boundary_blocks;
+    // not stored: the bases all shapes compare (forward and reverse placements)
+    mask128_t common_mask{0, 0}, common_mask_rev{0, 0};
+    // size in bits of r1 from which the locate works out the minimisers of a query ahead and prefetches them: r1 does
+    // not fit into the cache
+    static constexpr uint64_t prefetch_min_bits = uint64_t{1} << 29;
     using StreamingLookupFn = bool (RSHash::*)(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
     using LookupFn = uint64_t (RSHash::*)(const std::vector<mask128_t> &);
     StreamingLookupFn streaming_lookup_fn = nullptr;
@@ -184,6 +195,7 @@ private:
     using EF = sux::bits::EliasFano<sux::util::AllocType::MALLOC>;
     EF build_level(size_t, const std::vector<KeyValue>&);
     void last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
+    void fill_last_minimisers(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
     using Counts = std::vector<gtl::flat_hash_map<uint64_t, uint16_t>>;
     bool stored_placement(uint64_t, int, bool, const Counts &, uint64_t &, mask128_t &);
     std::vector<uint64_t> build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Counts &, const EntryEncoder &, bool lookup_only = false);
@@ -200,8 +212,6 @@ private:
     inline bool check_shape2(uint64_t *, uint64_t, const uint64_t, const uint64_t, uint64_t*, uint64_t*, const size_t, const size_t, const size_t, bool &, uint64_t &, uint64_t &, uint64_t &, uint64_t &, uint64_t &);
     template<int level>
     inline void fill_buffer(uint64_t *, uint64_t *, size_t, size_t);
-    template<int level>
-    inline void fill_buffer2(uint64_t *, uint64_t *, uint64_t *, size_t, size_t);
     template<int level>
     inline void fill_buffer128(uint64_t *, uint64_t *, size_t, size_t);
     inline bool check_overlap(uint64_t, uint64_t &, uint64_t &, uint64_t);
@@ -228,36 +238,64 @@ private:
     bool streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
     template<int no_shapes, bool use_ht, bool locate, bool first_hit = false>
     bool streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
-    template<int no_shapes, bool use_ht>
-    bool streaming_locate1(const seqan3::bitpacked_sequence<seqan3::dna4>&, std::vector<uint64_t>&, uint64_t &, uint64_t &);
-    template<int no_shapes, bool use_ht>
-    bool streaming_locate2(const seqan3::bitpacked_sequence<seqan3::dna4>&, std::vector<uint64_t>&, uint64_t &, uint64_t &);
-    template<int no_shapes, bool use_ht>
-    bool streaming_locate3(const seqan3::bitpacked_sequence<seqan3::dna4>&, std::vector<uint64_t>&, uint64_t &, uint64_t &);
+    // a window of the query (lo, hi word) and its reverse complement
+    struct QueryWindow { uint64_t value, value_hi, value_rev, value_rev_hi; };
+    // the state of one level of the streaming locate: the rolling minimiser, the last minimisers that are stored
+    // (with their offsets and text windows) and not stored on this level
+    struct LocateLevel {
+        uint64_t minimiser = 0;
+        size_t left_position = 0, right_position = 0;
+        bool rolling = false;
+        uint64_t current_pos = ~uint64_t{0}, current_neg = ~uint64_t{0};
+        size_t no_minimiser = 0;
+        uint64_t *offsets = nullptr, *buffer = nullptr;
+    };
+    template<int l, int max_level, int no_shapes, bool ahead>
+    inline bool locate_on_levels(LocateLevel *, const uint64_t, const uint64_t, const QueryWindow &, const uint64_t, const uint64_t, std::vector<uint64_t> &, uint64_t &, uint64_t &);
+    template<int max_level, int no_shapes, bool use_ht, bool ahead>
+    bool streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dna4>&, std::vector<uint64_t>&, uint64_t &, uint64_t &);
     template<int no_shapes, bool use_ht, bool locate>
     uint64_t lookup1(const std::vector<mask128_t> &);
     template<int no_shapes, bool use_ht, bool locate>
     uint64_t lookup2(const std::vector<mask128_t> &);
     template<int no_shapes, bool use_ht, bool locate>
     uint64_t lookup3(const std::vector<mask128_t> &);
-    template<int no_shapes, bool use_ht>
-    uint64_t locate1(const std::vector<mask128_t>&, std::vector<uint64_t>&, uint64_t &);
-    template<int no_shapes, bool use_ht>
-    uint64_t locate2(const std::vector<mask128_t>&, std::vector<uint64_t>&, uint64_t &);
-    template<int no_shapes, bool use_ht>
-    uint64_t locate3(const std::vector<mask128_t>&, std::vector<uint64_t>&, uint64_t &);
     template<int no_shapes, typename InSequence>
-    inline uint64_t match_window(const uint64_t, const uint64_t, const uint64_t, const bool, const bool, const uint64_t *, const uint64_t *, InSequence &&);
+    inline uint64_t match_window(const uint64_t, const uint64_t, const uint64_t, const bool, const bool, const QueryWindow &, const uint64_t, InSequence &&);
     template<int level, int no_shapes, typename WindowAt, typename InSequence>
-    inline bool locate_windows(const uint64_t *, const size_t, const uint64_t *, const uint64_t *, const size_t, const size_t, std::vector<uint64_t> &, uint64_t &, WindowAt &&, InSequence &&);
+    inline bool locate_windows(const uint64_t *, const size_t, const QueryWindow &, const uint64_t, const size_t, const size_t, std::vector<uint64_t> &, uint64_t &, WindowAt &&, InSequence &&);
     template<int level, int no_shapes>
-    inline bool locate_offsets(uint64_t *, const size_t, const size_t, const uint64_t *, const uint64_t *, const size_t, const size_t, std::vector<uint64_t> &, uint64_t &);
+    inline bool locate_offsets(uint64_t *, const size_t, const size_t, const QueryWindow &, const uint64_t, const size_t, const size_t, std::vector<uint64_t> &, uint64_t &);
     template<int max_level, int no_shapes, bool use_ht>
     uint64_t locate_kmers(const std::vector<mask128_t> &, std::vector<uint64_t> &, uint64_t &);
-    template<int level, int no_shapes>
-    inline void locate_buffer(uint64_t*, uint64_t*, uint64_t *, const size_t, const uint64_t *, const uint64_t *, const size_t, const size_t, std::vector<uint64_t> &, uint64_t&, uint64_t&);
-    template<int no_shapes, typename Window>
-    inline void locate_query_words(const Window &, uint64_t *, uint64_t *, uint64_t &, uint64_t &);
+    template<int no_shapes>
+    inline void kernel_of(const QueryWindow &, uint64_t &, uint64_t &);
+
+    template<int level>
+    inline uint64_t span() const { return level == 1 ? span1 : level == 2 ? span2 : span3; }
+    template<int level>
+    inline const bits::compact_vector &level_offsets() const {
+        if constexpr (level == 1) return offsets1;
+        else if constexpr (level == 2) return offsets2;
+        else return offsets3;
+    }
+    template<int level>
+    inline auto &level_r() {
+        if constexpr (level == 1) return r1;
+        else if constexpr (level == 2) return r2;
+        else return r3;
+    }
+    // the offsets [p, p + n) of the minimiser with this rank
+    template<int level>
+    inline void minimiser_range(const uint64_t rank, uint64_t &p, uint64_t &n) {
+        if constexpr (level == 1) { p = s1_select.select(rank); n = next_one(s1.data(), p + 1) - p; }
+        else if constexpr (level == 2) { p = s2_select.select(rank); n = next_one(s2.data(), p + 1) - p; }
+        else { p = s3_select.select(rank); n = next_one(s3.data(), p + 1) - p; }
+    }
+    template<int level>
+    inline void read_offsets(uint64_t *, size_t, size_t);
+    void initialise_boundary_blocks();
+    inline bool within_sequence(uint64_t, uint64_t);
 
     // the placements of the last level shapes within the query (bit 2i forward, 2i+1 reverse of ll_shapes[i]) from
     // the placements of a window (borders.active): hash table shape i is placement 2 * number_shapes + i, its
@@ -496,6 +534,7 @@ public:
         std::cout << "offsets3: " << (double) no_skmers3*offset_width/no_text_kmers << "\n";
         std::cout << "offsets4: " << (double) no_kmers4*offset_width/no_text_kmers << "\n";
         std::cout << "Last_level: " << (double) freq_space/no_text_kmers << "\n";
+        std::cout << "last minimisers: " << (double) last_minimisers.memory_bits()/no_text_kmers << "\n";
         std::cout << "R_1: " << (double) r1.bitCount()/no_text_kmers << "\n";
         std::cout << "R_2: " << (double) r2.bitCount()/no_text_kmers << "\n";
         std::cout << "R_3: " << (double) r3.bitCount()/no_text_kmers << "\n";
@@ -503,7 +542,7 @@ public:
         std::cout << "S_2: " << (double) (no_skmers2+1)/no_text_kmers << "\n";
         std::cout << "S_3: " << (double) (no_skmers3+1)/no_text_kmers << "\n";
     
-        std::cout << "total: " << (double) (no_skmers1*offset_width+no_skmers2*offset_width+no_skmers3*offset_width+2*N+r1.bitCount()+r2.bitCount()+r3.bitCount()+no_skmers1+1+s1_select.bitCount()+no_skmers2+1+s2_select.bitCount()+no_skmers3+1+s3_select.bitCount()+endpoints.bitCount()+freq_space)/no_text_kmers << "\n";
+        std::cout << "total: " << (double) (no_skmers1*offset_width+no_skmers2*offset_width+no_skmers3*offset_width+2*N+r1.bitCount()+r2.bitCount()+r3.bitCount()+no_skmers1+1+s1_select.bitCount()+no_skmers2+1+s2_select.bitCount()+no_skmers3+1+s3_select.bitCount()+endpoints.bitCount()+freq_space+last_minimisers.memory_bits()+(endpoints.size() >> 6))/no_text_kmers << "\n";
     }
     std::vector<mask128_t> rand_text_kmers(const uint64_t n) {
         std::uniform_int_distribution<uint32_t> distr;
@@ -559,115 +598,90 @@ const inline mask128_t RSHash::access(const size_t offset) {
 }
 
 
+// the first possible kernel starts of the minimiser occurrences [p, p + N). the text of all of them is prefetched: in a
+// large text every occurrence is a cache miss, they overlap instead of following one another
+template<int level>
+inline void RSHash::read_offsets(uint64_t *offsets, size_t p, size_t N)
+{
+    const uint64_t span = this->span<level>();
+    const auto read = level_offsets<level>().get_reader();
+    const uint64_t *words = text.data();
+    const uint64_t overlap = shapes.overlap, reach = window_size + span;
+    for(size_t i = 0; i < N; i++) {
+        const uint64_t offset = read(p + i) + 1 - span;
+        offsets[i] = offset;
+        __builtin_prefetch(words + ((offset - overlap) >> 5));
+        __builtin_prefetch(words + ((offset - overlap + reach) >> 5));
+    }
+}
+
+// the span windows of each minimiser occurrence, k-mers and windows of at most 32 bases in one word
 template<int level>
 inline void RSHash::fill_buffer(uint64_t *offsets, uint64_t *buffer, size_t p, size_t N)
 {
-    uint64_t span;
-    if constexpr (level == 1)
-        span = span1;
-    if constexpr (level == 2)
-        span = span2;
-    if constexpr (level == 3)
-        span = span3;
-    
-    for(size_t i = 0; i < N; i++) {
-        if constexpr (level == 1)
-            offsets[i] = offsets1.access(p+i) + 1 - span;
-        if constexpr (level == 2)
-            offsets[i] = offsets2.access(p+i) + 1 - span;
-        if constexpr (level == 3)
-            offsets[i] = offsets3.access(p+i) + 1 - span;
-    }
-    
+    const uint64_t span = this->span<level>();
+    const uint64_t overlap = shapes.overlap, mask = windowmask.lo, shift = windowshift, size = window_size;
+    read_offsets<level>(offsets, p, N);
+
     for(uint64_t i = 0; i < N; i++) {
-        uint64_t s = offsets[i] - shapes.overlap;
-        uint64_t e = s + span-1;
-            
-        uint64_t window = get_word64(s) & windowmask.lo;
-        uint64_t bits = get_word64(s + window_size); // assert span <= 32
-        
+        const uint64_t s = offsets[i] - overlap;
+        uint64_t window = get_word64(s) & mask;
+        uint64_t bits = get_word64(s + size); // assert span <= 32
+
         *buffer++ = window;
-        for(uint64_t j=s; j < e; j++) {
-            uint64_t const next_base = bits & 3ULL;
+        for(uint64_t j = 1; j < span; j++) {
+            window = (window >> 2) | ((bits & 3ULL) << shift);
             bits >>= 2;
-            window = (window >> 2) | (next_base << windowshift);
             *buffer++ = window;
         }
     }
-
 }
 
+// as fill_buffer, two words (lo, hi) per window
 template<int level>
 inline void RSHash::fill_buffer128(uint64_t *offsets, uint64_t *buffer, size_t p, size_t N)
 {
-    uint64_t span;
-    if constexpr (level == 1)
-        span = span1;
-    if constexpr (level == 2)
-        span = span2;
-    if constexpr (level == 3)
-        span = span3;
-    
-    for(size_t i = 0; i < N; i++) {
-        if constexpr (level == 1)
-            offsets[i] = offsets1.access(p+i) + 1 - span;
-        if constexpr (level == 2)
-            offsets[i] = offsets2.access(p+i) + 1 - span;
-        if constexpr (level == 3)
-            offsets[i] = offsets3.access(p+i) + 1 - span;
-    }
-    
+    const uint64_t span = this->span<level>();
+    const uint64_t overlap = shapes.overlap, shift = windowshift, size = window_size;
+    const mask128_t mask = windowmask;
+    read_offsets<level>(offsets, p, N);
+
     for(uint64_t i = 0; i < N; i++) {
-        uint64_t s = offsets[i] - shapes.overlap;
-        uint64_t e = s + span - 1;
-        
-        // todo: one cache line load?!
-        uint64_t window_lo = get_word64(s) & windowmask.lo;
-        uint64_t window_hi = get_word64(s + 32) & windowmask.hi;
-        uint64_t bits = get_word64(s + window_size); // assert span + overlap <= 32
-        
+        const uint64_t s = offsets[i] - overlap;
+        uint64_t window_lo = get_word64(s) & mask.lo;
+        uint64_t window_hi = get_word64(s + 32) & mask.hi;
+        uint64_t bits = get_word64(s + size); // assert span + overlap <= 32
+
         *buffer++ = window_lo;
         *buffer++ = window_hi;
-        for(uint64_t j=s; j < e; j++) {
-            uint64_t const next_base = bits & 3ULL;
+        for(uint64_t j = 1; j < span; j++) {
+            const uint64_t next_base = bits & 3ULL;
             bits >>= 2;
-            
-            if (window_size <= 32) {
-                // k-mers of at most 32 bases: the window lies in the low word, its last base at windowshift
-                window_lo = (window_lo >> 2) | (next_base << windowshift);
-            }
+            if(size <= 32)
+                // the window lies in the low word, its last base at windowshift
+                window_lo = (window_lo >> 2) | (next_base << shift);
             else {
-                window_lo = (window_lo >> 2) | ((window_hi & 3ULL) << 62);
-                window_hi = (window_hi >> 2) | (next_base << windowshift);
+                window_lo = (window_lo >> 2) | (window_hi << 62);
+                window_hi = (window_hi >> 2) | (next_base << shift);
             }
-
             *buffer++ = window_lo;
             *buffer++ = window_hi;
         }
     }
-
 }
 
-
-template<int level>
-inline void RSHash::fill_buffer2(uint64_t *offsets, uint64_t *buffer, uint64_t *endpositions, size_t p, size_t N)
+// whether the text positions [pos, pos + length) lie within one sequence
+inline bool RSHash::within_sequence(const uint64_t pos, const uint64_t length)
 {
-    uint64_t span;
-    if constexpr (level == 1)
-        span = span1;
-    if constexpr (level == 2)
-        span = span2;
-    if constexpr (level == 3)
-        span = span3;
-    
-    // same 128 bit windows (lo, hi interleaved) as for lookup, plus the sequence boundaries for each offset
-    fill_buffer128<level>(offsets, buffer, p, N);
-
-    for(uint64_t i = 0; i < N; i++) {
-        uint64_t next_endpoint;
-        endpositions[2*i] = endpoints.select(endpoints.rank(offsets[i]+span) - 1, &next_endpoint);
-        endpositions[2*i+1] = next_endpoint;
-    }
+    // a sequence boundary x with pos < x < pos + length
+    const uint64_t first = (pos + 1) >> 6, last = (pos + length - 1) >> 6;
+    bool boundary = false;
+    for(uint64_t b = first; b <= last; b++)
+        boundary |= (boundary_blocks[b >> 6] >> (b & 63)) & 1;
+    if(!boundary)
+        return true;
+    uint64_t start_pos, end_pos;
+    return check_overlap(pos, start_pos, end_pos, length);
 }
 
 inline bool RSHash::check_overlap(uint64_t text_pos, uint64_t &start_pos, uint64_t &end_pos, uint64_t length) {

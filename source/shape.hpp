@@ -414,18 +414,49 @@ struct ShapeBorders {
     int64_t first(const size_t s) const { return pad_left - offset[s]; }
     int64_t last(const size_t s, const int64_t L) const { return pad_left + L - length[s] - offset[s]; }
 
+    // the placements that start within the query in window w (w < size, else all), and those that end within the query
+    // if L - w = min_rest + i (all for larger, none for smaller L - w), see initialise_tables
+    std::vector<uint64_t> starts_within, ends_within;
+    int64_t min_rest = 0;
+    int64_t min_first = 0, max_first = 0, min_last_minus_L = 0, max_last_minus_L = 0;
+
+    void initialise_tables() {
+        if(offset.empty())
+            return;
+        min_first = min_last_minus_L = std::numeric_limits<int64_t>::max();
+        max_first = max_last_minus_L = std::numeric_limits<int64_t>::min();
+        for(size_t s = 0; s < offset.size(); s++) {
+            min_first = std::min(min_first, first(s));
+            max_first = std::max(max_first, first(s));
+            min_last_minus_L = std::min(min_last_minus_L, last(s, 0));
+            max_last_minus_L = std::max(max_last_minus_L, last(s, 0));
+        }
+        min_rest = -max_last_minus_L;
+        starts_within.assign(std::max<int64_t>(max_first, 0), 0);
+        ends_within.assign(max_last_minus_L - min_last_minus_L, 0);
+        for(size_t s = 0; s < offset.size(); s++) {
+            for(size_t w = 0; w < starts_within.size(); w++)
+                starts_within[w] |= uint64_t((int64_t) w >= first(s)) << s;
+            for(size_t i = 0; i < ends_within.size(); i++)
+                ends_within[i] |= uint64_t(min_rest + (int64_t) i >= -last(s, 0)) << s;
+        }
+    }
+
     // bit s is set iff placement s of window w lies within the query
     uint64_t active(const int64_t w, const int64_t L) const {
         if(w >= first_all && w <= last_all_minus_L + L)
             return all;
-        uint64_t mask = 0;
-        for(size_t s = 0; s < offset.size(); s++)
-            mask |= uint64_t(w >= first(s) && w <= last(s, L)) << s;
-        return mask;
+        const int64_t i = L - w - min_rest;
+        if(i < 0)
+            return 0;
+        return (w < (int64_t) starts_within.size() ? starts_within[w] : all) & (i < (int64_t) ends_within.size() ? ends_within[i] : all);
     }
 
     // number of windows of the padded query with at least one placement within the query
     uint64_t no_windows(const int64_t L) const {
+        // the windows of all placements overlap
+        if(!offset.empty() && max_first <= min_last_minus_L + L)
+            return max_last_minus_L + L - min_first + 1;
         std::vector<std::pair<int64_t, int64_t>> intervals;
         for(size_t s = 0; s < offset.size(); s++)
             if(first(s) <= last(s, L))
@@ -472,6 +503,7 @@ static inline ShapeBorders shape_borders(const Shapes64 &shapes, const std::vect
         borders.first_all = std::max(borders.first_all, borders.first(s));
         borders.last_all_minus_L = std::min(borders.last_all_minus_L, borders.last(s, 0));
     }
+    borders.initialise_tables();
 
     return borders;
 }

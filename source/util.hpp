@@ -12,6 +12,17 @@ static inline void do_not_optimize(const uint64_t value)
 }
 
 
+// the first set bit of words at or after pos (there has to be one)
+static inline uint64_t next_one(const uint64_t *words, const uint64_t pos)
+{
+    uint64_t i = pos >> 6;
+    uint64_t word = words[i] & (~uint64_t{0} << (pos & 63));
+    while(word == 0)
+        word = words[++i];
+    return (i << 6) + __builtin_ctzll(word);
+}
+
+
 static inline constexpr uint64_t compute_mask(uint64_t const size)
 {
     assert(size > 0u);
