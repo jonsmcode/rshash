@@ -11,6 +11,7 @@
 #include <cereal/types/vector.hpp>
 #include "kxsort.h"
 #include "compact_vector.hpp"
+#include "position_list.hpp"
 #include "position_entry.hpp"
 
 
@@ -71,6 +72,7 @@ struct FlatMap {
         size_t size() const { return len_; }
         iterator begin() const { return {values_->get_reader(), start_}; }
         iterator end() const { return {values_->get_reader(), start_ + len_}; }
+        void iterate() const { if(len_ > 0) iterate_entries(*values_, start_, start_ + len_); } // see iterate_entries
         void prefetch() const { if(len_ > 0) values_->prefetch(start_); }
     };
 #endif

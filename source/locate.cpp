@@ -153,10 +153,7 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
 
     // the entries (sequence, position, orientation) of the values [begin, end) are iterated over, but not decoded and
     // reported
-    auto iterate = [&](const bits::compact_vector &values, const uint64_t begin, const uint64_t end) {
-        const auto read = values.get_reader();
-        for(uint64_t o = begin; o < end; o++) do_not_optimize(read(o)); // positions.push_back(...)
-    };
+    // (iterate_entries)
 
     // several structures: from a key to its entries is a chain of cache misses. every step is taken for all keys before
     // the next one, so that the chains overlap
@@ -179,7 +176,7 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
             }
             for(size_t i = 0; i < no_found; i++) {
                 const auto [begin, end] = lists[i];
-                iterate(map(probes[i]).values, begin, end);
+                iterate_entries(map(probes[i]).values, begin, end); // positions.push_back(...)
                 no_positions += probes[i].times * (end - begin);
             }
             return no_found > 0;
@@ -193,7 +190,7 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
             const auto values = map(probes[i]).find(probes[i].key);
             if(values.empty())
                 continue;
-            for(const uint64_t v : values) do_not_optimize(v); // positions.push_back(...)
+            values.iterate(); // positions.push_back(...)
             no_positions += probes[i].times * values.size();
             found = true;
         }

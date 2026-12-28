@@ -1,5 +1,5 @@
 add_executable (rshash main.cpp locate.cpp lookup.cpp build.cpp io.cpp)
-target_compile_options(rshash PRIVATE -O3 -march=native -Wno-interference-size)
+target_compile_options(rshash PRIVATE -O3 -march=native -falign-loops=64 -Wno-interference-size)
 target_include_directories(rshash PRIVATE ${CMAKE_SOURCE_DIR}/sux)
 target_compile_definitions(rshash PRIVATE PARSEARCH)
 # target_include_directories(rshash PRIVATE ${CMAKE_SOURCE_DIR}/lib/gtl)

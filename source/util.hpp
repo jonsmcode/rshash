@@ -1,3 +1,8 @@
+#pragma once
+
+#include <cassert>
+#include <cstdint>
+
 struct mask128_t {
     uint64_t lo;
     uint64_t hi;
