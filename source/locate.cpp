@@ -264,8 +264,7 @@ uint64_t RSHash::locate_kmers(const std::vector<mask128_t> &kmers, std::vector<u
             on_level = on_level || locate_level.template operator()<3>();
         // the last level: for the windows whose minimisers are not stored on the levels, and with ll_always for all
         // (its text windows are not on the levels, so their positions are added, but a window counts once)
-        // (after the levels, minimiser is the one of the deepest level)
-        if(ll_always || (!on_level && last_minimisers.may_contain(minimiser)))
+        if(!on_level || ll_always)
             if(locate_last_level<no_shapes, use_ht>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi, positions, no_positions) && found_kmers == found_before)
                 found_kmers++;
     }
@@ -561,7 +560,6 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
     for(int64_t i = 0; i < size - 1; i++)
         add_base();
 
-    uint64_t absent_minimiser = ~uint64_t{0};   // the last minimiser that is not on the last level
     auto search = [&](const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const uint64_t bucket) {
         const uint64_t found_before = found_kmers;
         // at the end of the window: none of its hits are kept if they are too many (set_max_hits)
@@ -576,16 +574,6 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
             }
         } limit{no_positions, skipped_windows, no_positions, max_hits};
         const bool on_level = locate_on_levels<1, max_level, no_shapes, ahead>(levels, kernel, kernel_rev, window, active, bucket, positions, no_positions, found_kmers);
-        if(!on_level && !ll_always) {
-            // most kernels that are not in the text are recognised by their minimiser
-            const uint64_t minimiser = levels[max_level - 1].minimiser;
-            if(minimiser == absent_minimiser)
-                return;
-            if(!last_minimisers.may_contain(minimiser)) {
-                absent_minimiser = minimiser;
-                return;
-            }
-        }
         // with ll_always the last level for the other windows as well: its text windows are not on the levels, so their
         // positions are added, but a window counts once
         if((!on_level || ll_always) &&

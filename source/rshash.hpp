@@ -12,7 +12,6 @@
 #include "flat_map.hpp"
 #include "core_map.hpp"
 #include "bitvector_map.hpp"
-#include "key_filter.hpp"
 
 using namespace seqan3::literals;
 using namespace seqan3::contrib::sdsl;
@@ -150,9 +149,6 @@ private:
     std::vector<bits::compact_vector> offsetsi;
     sux::bits::EliasFano<sux::util::AllocType::MALLOC> endpoints;
     std::vector<uint64_t> text;
-    // the minimisers of the last level kernels on the deepest level (approximate): a kernel with another minimiser is
-    // not in the text, the last level is not queried. empty for older indexes
-    KeyFilter last_minimisers;
     // see set_max_hits
     uint64_t max_hits = ~uint64_t{0}, skipped_windows = 0;
     // not stored: bit b is set if a sequence starts or ends at a text position in [64b, 64b + 64)
@@ -197,7 +193,6 @@ private:
     using EF = sux::bits::EliasFano<sux::util::AllocType::MALLOC>;
     EF build_level(size_t, const std::vector<KeyValue>&);
     void last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
-    void fill_last_minimisers(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
     using Counts = std::vector<gtl::flat_hash_map<uint64_t, uint16_t>>;
     bool stored_placement(uint64_t, int, bool, const Counts &, uint64_t &, mask128_t &);
     std::vector<uint64_t> build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Counts &, const EntryEncoder &, bool lookup_only = false);
@@ -540,7 +535,6 @@ public:
         std::cout << "offsets3: " << (double) no_skmers3*offset_width/no_text_kmers << "\n";
         std::cout << "offsets4: " << (double) no_kmers4*offset_width/no_text_kmers << "\n";
         std::cout << "Last_level: " << (double) freq_space/no_text_kmers << "\n";
-        std::cout << "last minimisers: " << (double) last_minimisers.memory_bits()/no_text_kmers << "\n";
         std::cout << "R_1: " << (double) r1.bitCount()/no_text_kmers << "\n";
         std::cout << "R_2: " << (double) r2.bitCount()/no_text_kmers << "\n";
         std::cout << "R_3: " << (double) r3.bitCount()/no_text_kmers << "\n";
@@ -548,7 +542,7 @@ public:
         std::cout << "S_2: " << (double) (no_skmers2+1)/no_text_kmers << "\n";
         std::cout << "S_3: " << (double) (no_skmers3+1)/no_text_kmers << "\n";
     
-        std::cout << "total: " << (double) (no_skmers1*offset_width+no_skmers2*offset_width+no_skmers3*offset_width+2*N+r1.bitCount()+r2.bitCount()+r3.bitCount()+no_skmers1+1+s1_select.bitCount()+no_skmers2+1+s2_select.bitCount()+no_skmers3+1+s3_select.bitCount()+endpoints.bitCount()+freq_space+last_minimisers.memory_bits()+(endpoints.size() >> 6))/no_text_kmers << "\n";
+        std::cout << "total: " << (double) (no_skmers1*offset_width+no_skmers2*offset_width+no_skmers3*offset_width+2*N+r1.bitCount()+r2.bitCount()+r3.bitCount()+no_skmers1+1+s1_select.bitCount()+no_skmers2+1+s2_select.bitCount()+no_skmers3+1+s3_select.bitCount()+endpoints.bitCount()+freq_space+(endpoints.size() >> 6))/no_text_kmers << "\n";
     }
     std::vector<mask128_t> rand_text_kmers(const uint64_t n) {
         std::uniform_int_distribution<uint32_t> distr;

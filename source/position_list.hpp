@@ -71,7 +71,24 @@ struct Unpack8 {
         }
     }
 #endif
-    const auto read = values.get_reader();
+    // scalars: gcc keeps a struct (compact_vector::reader) on the stack and loads it again after every do_not_optimize
+    const auto [first_byte, entry_width, entry_mask] = values.get_reader();
+    const char *data = first_byte;
+    const uint64_t width = entry_width, mask = entry_mask;
+    uint64_t bit = begin * width;
+    auto next = [&]() {
+        uint64_t word;
+        __builtin_memcpy(&word, data + (bit >> 3), sizeof(word));
+        do_not_optimize((word >> (bit & 7)) & mask);
+        bit += width;
+    };
+    // still one by one, but unrolled: 0.40 instead of 0.60 ns per entry (Zen 4)
+    for(; begin + 4 <= end; begin += 4) {
+        next();
+        next();
+        next();
+        next();
+    }
     for(; begin < end; begin++)
-        do_not_optimize(read(begin));
+        next();
 }

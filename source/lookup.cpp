@@ -258,7 +258,7 @@ uint64_t RSHash::lookup1(const std::vector<mask128_t> &kmers)
                 (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
         }
         else {
-            occurences += (ll_always || last_minimisers.may_contain(minimiser)) && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
+            occurences += lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
         }
     }
 
@@ -318,7 +318,7 @@ uint64_t RSHash::lookup2(const std::vector<mask128_t> &kmers)
                 (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
         }
         else {
-            occurences += (ll_always || last_minimisers.may_contain(minimiser)) && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
+            occurences += lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
         }
     }
 
@@ -387,7 +387,7 @@ uint64_t RSHash::lookup3(const std::vector<mask128_t> &kmers)
                 (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
         }
         else {
-            occurences += (ll_always || last_minimisers.may_contain(minimiser)) && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
+            occurences += lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
         }
     }
 
@@ -855,9 +855,7 @@ bool RSHash::streaming_lookup1(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     current_minimiser1 = minimiser1;
                 }    
                 else {
-                    // most kernels that are not in the text are recognised by their minimiser
-                    if(ll_always || last_minimisers.may_contain(minimiser1))
-                        occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
+                    occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
                     ll_queried = true;
                     found = false;
                     current_neg_minimiser1 = minimiser1;
@@ -1003,9 +1001,7 @@ bool RSHash::streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                         current_neg_minimiser1 = minimiser1;
                     }   
                     else {
-                        // most kernels that are not in the text are recognised by their minimiser
-                        if(ll_always || last_minimisers.may_contain(minimiser2))
-                            occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
+                        occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
                         ll_queried = true;
                         found = false;
                         current_neg_minimiser1 = minimiser1;
@@ -1187,9 +1183,7 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                             current_neg_minimiser2 = minimiser2;
                         }
                         else {
-                            // most kernels that are not in the text are recognised by their minimiser
-                            if(ll_always || last_minimisers.may_contain(minimiser3))
-                                occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
+                            occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
                             ll_queried = true;
                             found = false;
                             current_neg_minimiser1 = minimiser1;

@@ -169,7 +169,6 @@ int RSHash::save(const std::filesystem::path &filepath) {
     if(core_lists)
         archive(core_map, canonical_bitvectors, bitvectors);
     archive(position_bits);
-    archive(last_minimisers);
 
     out.close();
     return 0;
@@ -241,10 +240,6 @@ int RSHash::load(const std::filesystem::path &filepath) {
     position_bits = 0;
     if(in.peek() != std::ifstream::traits_type::eof())
         archive(position_bits);
-    // older indexes: empty, every kernel is looked up on the last level
-    last_minimisers = KeyFilter{};
-    if(in.peek() != std::ifstream::traits_type::eof())
-        archive(last_minimisers);
     in.close();
 
     this->s1_select = sux::bits::SimpleSelect(reinterpret_cast<uint64_t*>(s1.data()), s1.size(), 3);
