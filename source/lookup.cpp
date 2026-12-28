@@ -1,3 +1,4 @@
+#include <array>
 #include <filesystem>
 #include <seqan3/io/sequence_file/all.hpp>
 #include <cereal/archives/binary.hpp>
@@ -104,6 +105,17 @@ uint64_t RSHash::lookup(const std::vector<mask128_t> &kmers) {
 }
 
 
+// memory of the thread for at least n words, reused by its queries
+template<int i>
+static inline uint64_t* scratch(const size_t n)
+{
+    static thread_local std::vector<uint64_t> memory;
+    if(memory.size() < n)
+        memory.resize(n);
+    return memory.data();
+}
+
+
 // canonical: the canonical structures (the k-mers or the first no_symmetric shapes), structures: the forward and
 // reverse structure of the other shapes (see number_symmetric). shapes: the last level shapes (none: k-mers), active:
 // their placements within the query (see last_level_active)
@@ -115,6 +127,17 @@ inline bool contains_impl(Canonical &canonical, Structures &structures, const st
     if(no_shapes == 0)
         return canonical[0].contains(std::min<uint64_t>(kmer, kmer_rc));
 
+    std::array<uint64_t, 16> few_keys, few_places;
+    std::vector<uint64_t> many_keys, many_places;   // more than eight hash table shapes (--ht-shape)
+    uint64_t *keys = few_keys.data(), *places = few_places.data();
+    if(2 * static_cast<size_t>(no_shapes) > few_keys.size()) [[unlikely]] {
+        many_keys.resize(2 * no_shapes);
+        many_places.resize(2 * no_shapes);
+        keys = many_keys.data();
+        places = many_places.data();
+    }
+    // the structure of a key: canonical[place] for place < no_symmetric, else structures[place - no_symmetric]
+    size_t n = 0;
     int i = 0;
     // symmetric shapes: the reverse value is the reverse complement of the forward value (the reverse placement
     // covers the same bases), so only the canonical value of the forward placement is looked up
@@ -122,20 +145,43 @@ inline bool contains_impl(Canonical &canonical, Structures &structures, const st
         const Shape64 &shape = shapes[i];
         const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
         const uint64_t shape_rev  = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
-        if((active >> (2*i)) & 1 && canonical[i].contains(std::min(shape_fwd, shape_rev)))
-            return true;
+        if((active >> (2*i)) & 1) {
+            keys[n] = std::min(shape_fwd, shape_rev);
+            places[n++] = i;
+        }
     }
     for(; i < no_shapes; ++i) {
         const Shape64 &shape = shapes[i];
         const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
         const uint64_t shape_rev  = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
-        const size_t j = 2 * (i - no_symmetric);
+        const size_t j = no_symmetric + 2 * (i - no_symmetric);
 
         // only the placements within the query (bit 2i forward, 2i+1 reverse of active)
-        if(((active >> (2*i)) & 1 && structures[j].contains(shape_fwd)) ||
-           ((active >> (2*i + 1)) & 1 && structures[j + 1].contains(shape_rev)))
-            return true;
+        if((active >> (2*i)) & 1) {
+            keys[n] = shape_fwd;
+            places[n++] = j;
+        }
+        if((active >> (2*i + 1)) & 1) {
+            keys[n] = shape_rev;
+            places[n++] = j + 1;
+        }
     }
+
+    // the cache misses of all structures overlap
+    const size_t no_canonical = no_symmetric;
+    auto with = [&](const size_t p, auto &&f) {
+        return places[p] < no_canonical ? f(canonical[places[p]], keys[p]) : f(structures[places[p] - no_canonical], keys[p]);
+    };
+    if(n > 1) {
+        for(size_t p = 0; p < n; ++p)
+            with(p, [](auto &structure, const uint64_t key) { structure.prefetch(key); return true; });
+        if constexpr (requires { canonical[0].prefetch_bucket(keys[0]); })
+            for(size_t p = 0; p < n; ++p)
+                with(p, [](auto &structure, const uint64_t key) { structure.prefetch_bucket(key); return true; });
+    }
+    for(size_t p = 0; p < n; ++p)
+        if(with(p, [](auto &structure, const uint64_t key) -> bool { return structure.contains(key); }))
+            return true;
 
     return false;
 }
@@ -173,7 +219,7 @@ inline bool RSHash::lookup_last_level(const uint64_t kmer, const uint64_t kmer_h
 template<int no_shapes, bool use_ht, bool locate>
 uint64_t RSHash::lookup1(const std::vector<mask128_t> &kmers)
 {
-    uint64_t* offsets = new uint64_t[m_thres1];
+    uint64_t* offsets = scratch<0>(m_thres1);
     uint64_t minimiser, minimiser_rank, kernel, kernel_rev;
     size_t left_minimiser_position, right_minimiser_position;
     constexpr size_t n = std::max(2, 2*no_shapes);
@@ -207,16 +253,15 @@ uint64_t RSHash::lookup1(const std::vector<mask128_t> &kmers)
         minimiser = find_minimiser<1>(kernel, kernel_rev, left_minimiser_position, right_minimiser_position);
         if(r1.contains(minimiser, minimiser_rank)) {
             size_t p = s1_select.select(minimiser_rank);
-            size_t no_minimiser = s1_select.select(minimiser_rank+1) - p;
+            size_t no_minimiser = next_one(s1.data(), p + 1) - p;
             occurences += check<1, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
                 (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
         }
         else {
-            occurences += lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
+            occurences += (ll_always || last_minimisers.may_contain(minimiser)) && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
         }
     }
 
-    delete[] offsets;
 
     return occurences;
 }
@@ -225,7 +270,7 @@ uint64_t RSHash::lookup1(const std::vector<mask128_t> &kmers)
 template<int no_shapes, bool use_ht, bool locate>
 uint64_t RSHash::lookup2(const std::vector<mask128_t> &kmers)
 {
-    uint64_t* offsets = new uint64_t[std::max(m_thres1, m_thres2)];
+    uint64_t* offsets = scratch<0>(std::max(m_thres1, m_thres2));
     uint64_t minimiser, minimiser_rank, kernel, kernel_rev;
     size_t left_minimiser_position, right_minimiser_position;
     constexpr size_t n = std::max(2, 2*no_shapes);
@@ -259,7 +304,7 @@ uint64_t RSHash::lookup2(const std::vector<mask128_t> &kmers)
         minimiser = find_minimiser<1>(kernel, kernel_rev, left_minimiser_position, right_minimiser_position);
         if(r1.contains(minimiser, minimiser_rank)) {
             size_t p = s1_select.select(minimiser_rank);
-            size_t no_minimiser = s1_select.select(minimiser_rank+1) - p;
+            size_t no_minimiser = next_one(s1.data(), p + 1) - p;
             occurences += check<1, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
                 (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
             continue;
@@ -268,16 +313,15 @@ uint64_t RSHash::lookup2(const std::vector<mask128_t> &kmers)
         minimiser = find_minimiser<2>(kernel, kernel_rev, left_minimiser_position, right_minimiser_position);
         if(r2.contains(minimiser, minimiser_rank)) {
             size_t p = s2_select.select(minimiser_rank);
-            size_t no_minimiser = s2_select.select(minimiser_rank+1) - p;
+            size_t no_minimiser = next_one(s2.data(), p + 1) - p;
             occurences += check<2, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
                 (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
         }
         else {
-            occurences += lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
+            occurences += (ll_always || last_minimisers.may_contain(minimiser)) && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
         }
     }
 
-    delete[] offsets;
 
     return occurences;
 }
@@ -286,7 +330,7 @@ uint64_t RSHash::lookup2(const std::vector<mask128_t> &kmers)
 template<int no_shapes, bool use_ht, bool locate>
 uint64_t RSHash::lookup3(const std::vector<mask128_t> &kmers)
 {
-    uint64_t* offsets = new uint64_t[std::max({m_thres1, m_thres2, m_thres3})];
+    uint64_t* offsets = scratch<0>(std::max({m_thres1, m_thres2, m_thres3}));
     uint64_t minimiser, minimiser_rank, kernel, kernel_rev;
     size_t left_minimiser_position, right_minimiser_position;
     constexpr size_t n = std::max(2, 2*no_shapes);
@@ -320,7 +364,7 @@ uint64_t RSHash::lookup3(const std::vector<mask128_t> &kmers)
         minimiser = find_minimiser<1>(kernel, kernel_rev, left_minimiser_position, right_minimiser_position);
         if(r1.contains(minimiser, minimiser_rank)) {
             size_t p = s1_select.select(minimiser_rank);
-            size_t no_minimiser = s1_select.select(minimiser_rank+1) - p;
+            size_t no_minimiser = next_one(s1.data(), p + 1) - p;
             occurences += check<1, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
                 (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
             continue;
@@ -329,7 +373,7 @@ uint64_t RSHash::lookup3(const std::vector<mask128_t> &kmers)
         minimiser = find_minimiser<2>(kernel, kernel_rev, left_minimiser_position, right_minimiser_position);
         if(r2.contains(minimiser, minimiser_rank)) {
             size_t p = s2_select.select(minimiser_rank);
-            size_t no_minimiser = s2_select.select(minimiser_rank+1) - p;
+            size_t no_minimiser = next_one(s2.data(), p + 1) - p;
             occurences += check<2, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
                 (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
             continue;
@@ -338,16 +382,15 @@ uint64_t RSHash::lookup3(const std::vector<mask128_t> &kmers)
         minimiser = find_minimiser<3>(kernel, kernel_rev, left_minimiser_position, right_minimiser_position);
         if(r3.contains(minimiser, minimiser_rank)) {
             size_t p = s3_select.select(minimiser_rank);
-            size_t no_minimiser = s3_select.select(minimiser_rank+1) - p;
+            size_t no_minimiser = next_one(s3.data(), p + 1) - p;
             occurences += check<3, no_shapes>(shapes_fwd, shapes_rev, offsets, p, left_minimiser_position, right_minimiser_position, no_minimiser) ||
                 (ll_always && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi));
         }
         else {
-            occurences += lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
+            occurences += (ll_always || last_minimisers.may_contain(minimiser)) && lookup_last_level<no_shapes, use_ht, locate>(kmer.lo, kmer.hi, kmer_rc.lo, kmer_rc.hi);
         }
     }
 
-    delete[] offsets;
 
     return occurences;
 }
@@ -729,8 +772,8 @@ bool RSHash::streaming_lookup1(const seqan3::bitpacked_sequence<seqan3::dna4> &q
     constexpr uint64_t INF = std::numeric_limits<uint64_t>::max();
     uint64_t current_minimiser1=INF;
     uint64_t current_neg_minimiser1=INF;
-    uint64_t* offsets1 = new uint64_t[m_thres1];
-    uint64_t* buffer1 = new uint64_t[2*(m_thres1 * span1)];
+    uint64_t* offsets1 = scratch<0>(m_thres1);
+    uint64_t* buffer1 = scratch<3>(2*(m_thres1 * span1));
     size_t no_skmers1;
     uint64_t sequence_begin, sequence_end;
     uint64_t text_pos;
@@ -804,7 +847,7 @@ bool RSHash::streaming_lookup1(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                 }
                 else if(minimiser1 != current_neg_minimiser1 && r1.contains(minimiser1, minimiser1_rank)) {
                     const size_t p = s1_select.select(minimiser1_rank);
-                    no_skmers1 = s1_select.select(minimiser1_rank+1) - p;
+                    no_skmers1 = next_one(s1.data(), p + 1) - p;
 
                     fill_buffer128<1>(offsets1, buffer1, p, no_skmers1);
                     found = lookup_buffer128<1, no_shapes>(buffer1, offsets1, no_skmers1, window.value, window.value_rev, shapes_fwd, shapes_rev, text_pos, left_minimiser1_position, right_minimiser1_position, forward, sequence_begin, sequence_end, text_kmer_lo, text_kmer_hi);
@@ -812,7 +855,9 @@ bool RSHash::streaming_lookup1(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     current_minimiser1 = minimiser1;
                 }    
                 else {
-                    occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
+                    // most kernels that are not in the text are recognised by their minimiser
+                    if(ll_always || last_minimisers.may_contain(minimiser1))
+                        occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
                     ll_queried = true;
                     found = false;
                     current_neg_minimiser1 = minimiser1;
@@ -832,8 +877,6 @@ bool RSHash::streaming_lookup1(const seqan3::bitpacked_sequence<seqan3::dna4> &q
     else
         scan(query);
 
-    delete[] offsets1;
-    delete[] buffer1;
     
     found_kmers += occurences;
     return occurences > 0;
@@ -846,10 +889,10 @@ bool RSHash::streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
     constexpr uint64_t INF = std::numeric_limits<uint64_t>::max();
     uint64_t current_minimiser1=INF, current_minimiser2=INF;
     uint64_t current_neg_minimiser1=INF, current_neg_minimiser2=INF;
-    uint64_t* offsets1 = new uint64_t[m_thres1];
-    uint64_t* offsets2 = new uint64_t[m_thres2];
-    uint64_t* buffer1 = new uint64_t[2*(m_thres1 * span1)];
-    uint64_t* buffer2 = new uint64_t[2*(m_thres2 * span2)];
+    uint64_t* offsets1 = scratch<0>(m_thres1);
+    uint64_t* offsets2 = scratch<1>(m_thres2);
+    uint64_t* buffer1 = scratch<3>(2*(m_thres1 * span1));
+    uint64_t* buffer2 = scratch<4>(2*(m_thres2 * span2));
     size_t no_skmers1, no_skmers2, no_skmers3;
     uint64_t sequence_begin, sequence_end;
     uint64_t text_pos;
@@ -929,7 +972,7 @@ bool RSHash::streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                 }
                 else if(minimiser1 != current_neg_minimiser1 && r1.contains(minimiser1, minimiser1_rank)) {
                     const size_t p = s1_select.select(minimiser1_rank);
-                    no_skmers1 = s1_select.select(minimiser1_rank+1) - p;
+                    no_skmers1 = next_one(s1.data(), p + 1) - p;
 
                     fill_buffer128<1>(offsets1, buffer1, p, no_skmers1);
                     found = lookup_buffer128<1, no_shapes>(buffer1, offsets1, no_skmers1, window.value, window.value_rev, shapes_fwd, shapes_rev, text_pos, left_minimiser1_position, right_minimiser1_position, forward, sequence_begin, sequence_end, text_kmer_lo, text_kmer_hi);
@@ -951,7 +994,7 @@ bool RSHash::streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     }
                     else if(minimiser2 != current_neg_minimiser2 && r2.contains(minimiser2, minimiser2_rank)) {
                         const size_t p = s2_select.select(minimiser2_rank);
-                        no_skmers2 = s2_select.select(minimiser2_rank+1) - p;
+                        no_skmers2 = next_one(s2.data(), p + 1) - p;
 
                         fill_buffer128<2>(offsets2, buffer2, p, no_skmers2);
                         found = lookup_buffer128<2, no_shapes>(buffer2, offsets2, no_skmers2, window.value, window.value_rev, shapes_fwd, shapes_rev, text_pos, left_minimiser2_position, right_minimiser2_position, forward, sequence_begin, sequence_end, text_kmer_lo, text_kmer_hi);
@@ -960,7 +1003,9 @@ bool RSHash::streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                         current_neg_minimiser1 = minimiser1;
                     }   
                     else {
-                        occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
+                        // most kernels that are not in the text are recognised by their minimiser
+                        if(ll_always || last_minimisers.may_contain(minimiser2))
+                            occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
                         ll_queried = true;
                         found = false;
                         current_neg_minimiser1 = minimiser1;
@@ -982,10 +1027,6 @@ bool RSHash::streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4> &q
     else
         scan(query);
 
-    delete[] offsets1;
-    delete[] offsets2;
-    delete[] buffer1;
-    delete[] buffer2;
     
     found_kmers += occurences;
     return occurences > 0;
@@ -998,12 +1039,12 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
     constexpr uint64_t INF = std::numeric_limits<uint64_t>::max();
     uint64_t current_minimiser1=INF, current_minimiser2=INF, current_minimiser3=INF;
     uint64_t current_neg_minimiser1=INF, current_neg_minimiser2=INF, current_neg_minimiser3=INF;
-    uint64_t* offsets1 = new uint64_t[m_thres1];
-    uint64_t* offsets2 = new uint64_t[m_thres2];
-    uint64_t* offsets3 = new uint64_t[m_thres3];
-    uint64_t* buffer1 = new uint64_t[2*(m_thres1 * span1)];
-    uint64_t* buffer2 = new uint64_t[2*(m_thres2 * span2)];
-    uint64_t* buffer3 = new uint64_t[2*(m_thres3 * span3)];
+    uint64_t* offsets1 = scratch<0>(m_thres1);
+    uint64_t* offsets2 = scratch<1>(m_thres2);
+    uint64_t* offsets3 = scratch<2>(m_thres3);
+    uint64_t* buffer1 = scratch<3>(2*(m_thres1 * span1));
+    uint64_t* buffer2 = scratch<4>(2*(m_thres2 * span2));
+    uint64_t* buffer3 = scratch<5>(2*(m_thres3 * span3));
     size_t no_skmers1, no_skmers2, no_skmers3;
     uint64_t sequence_begin, sequence_end;
     uint64_t text_pos;
@@ -1089,7 +1130,7 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                 }
                 else if(minimiser1 != current_neg_minimiser1 && r1.contains(minimiser1, minimiser1_rank)) {
                     const size_t p = s1_select.select(minimiser1_rank);
-                    no_skmers1 = s1_select.select(minimiser1_rank+1) - p;
+                    no_skmers1 = next_one(s1.data(), p + 1) - p;
 
                     fill_buffer128<1>(offsets1, buffer1, p, no_skmers1);
                     found = lookup_buffer128<1, no_shapes>(buffer1, offsets1, no_skmers1, window.value, window.value_rev, shapes_fwd, shapes_rev, text_pos, left_minimiser1_position, right_minimiser1_position, forward, sequence_begin, sequence_end, text_kmer_lo, text_kmer_hi);
@@ -1113,7 +1154,7 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                     }
                     else if(minimiser2 != current_neg_minimiser2 && r2.contains(minimiser2, minimiser2_rank)) {
                         const size_t p = s2_select.select(minimiser2_rank);
-                        no_skmers2 = s2_select.select(minimiser2_rank+1) - p;
+                        no_skmers2 = next_one(s2.data(), p + 1) - p;
 
                         fill_buffer128<2>(offsets2, buffer2, p, no_skmers2);
                         found = lookup_buffer128<2, no_shapes>(buffer2, offsets2, no_skmers2, window.value, window.value_rev, shapes_fwd, shapes_rev, text_pos, left_minimiser2_position, right_minimiser2_position, forward, sequence_begin, sequence_end, text_kmer_lo, text_kmer_hi);
@@ -1136,7 +1177,7 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                         }
                         else if(minimiser3 != current_neg_minimiser3 && r3.contains(minimiser3, minimiser3_rank)) {
                             const size_t p = s3_select.select(minimiser3_rank);
-                            no_skmers3 = s3_select.select(minimiser3_rank+1) - p;
+                            no_skmers3 = next_one(s3.data(), p + 1) - p;
 
                             fill_buffer128<3>(offsets3, buffer3, p, no_skmers3);
                             found = lookup_buffer128<3, no_shapes>(buffer3, offsets3, no_skmers3, window.value, window.value_rev, shapes_fwd, shapes_rev, text_pos, left_minimiser3_position, right_minimiser3_position, forward, sequence_begin, sequence_end, text_kmer_lo, text_kmer_hi);
@@ -1146,7 +1187,9 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
                             current_neg_minimiser2 = minimiser2;
                         }
                         else {
-                            occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
+                            // most kernels that are not in the text are recognised by their minimiser
+                            if(ll_always || last_minimisers.may_contain(minimiser3))
+                                occurences += lookup_last_level<no_shapes, use_ht, locate>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, active);
                             ll_queried = true;
                             found = false;
                             current_neg_minimiser1 = minimiser1;
@@ -1170,12 +1213,6 @@ bool RSHash::streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4> &q
     else
         scan(query);
 
-    delete[] offsets1;
-    delete[] offsets2;
-    delete[] offsets3;
-    delete[] buffer1;
-    delete[] buffer2;
-    delete[] buffer3;
     
     found_kmers += occurences;
     return occurences > 0;
