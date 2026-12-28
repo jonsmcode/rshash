@@ -50,12 +50,21 @@ struct Unpack8 {
 {
 #ifdef CORE_MAP_AVX512
     if(end - begin >= 16 && values.width() <= 57) {
+        // all constants in registers: the members of unpack would be loaded again after every do_not_optimize
         const Unpack8 unpack(values, begin);
-        alignas(64) uint64_t entries[8];
-        for(; begin + 8 <= end; begin += 8) {
-            _mm512_store_si512(entries, unpack.load(begin, 8));
-            for(int i = 0; i < 8; i++)
-                do_not_optimize(entries[i]);
+        const __m512i bytes = unpack.bytes, shifts = unpack.shifts, mask = unpack.mask;
+        const uint64_t width = values.width();
+        const char *next = unpack.data + (begin * width >> 3);
+        for(; begin + 8 <= end && next + 64 <= unpack.data_end; begin += 8, next += width) {
+            const __m512i entries = _mm512_and_si512(_mm512_srlv_epi64(_mm512_permutexvar_epi8(bytes, _mm512_loadu_si512(next)), shifts), mask);
+            const __m256i low = _mm512_castsi512_si256(entries), high = _mm512_extracti64x4_epi64(entries, 1);
+            for(const __m256i half : {low, high}) {
+                const __m128i x = _mm256_castsi256_si128(half), y = _mm256_extracti128_si256(half, 1);
+                do_not_optimize(_mm_cvtsi128_si64(x));
+                do_not_optimize(_mm_extract_epi64(x, 1));
+                do_not_optimize(_mm_cvtsi128_si64(y));
+                do_not_optimize(_mm_extract_epi64(y, 1));
+            }
         }
     }
 #endif
