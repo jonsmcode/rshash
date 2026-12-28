@@ -1,4 +1,6 @@
 #include <array>
+#include <atomic>
+#include <thread>
 #include <filesystem>
 #include <seqan3/io/sequence_file/all.hpp>
 #include <cereal/archives/binary.hpp>
@@ -14,21 +16,27 @@ void RSHash::initialise_locatefn_impl()
     switch (level) {
     case 1:
         streaming_locate_fn = ahead ? &RSHash::streaming_locate_levels<1, no_shapes, use_ht, true> : &RSHash::streaming_locate_levels<1, no_shapes, use_ht, false>;
+        shift_locate_fn     = &RSHash::streaming_locate_levels<1, no_shapes, use_ht, false, LocateMode::shift>;
+        unique_locate_fn    = &RSHash::streaming_locate_levels<1, no_shapes, use_ht, false, LocateMode::unique>;
         locate_fn           = &RSHash::locate_kmers<1, no_shapes, use_ht>;
         break;
 
     case 2:
         streaming_locate_fn = ahead ? &RSHash::streaming_locate_levels<2, no_shapes, use_ht, true> : &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false>;
+        shift_locate_fn     = &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false, LocateMode::shift>;
+        unique_locate_fn    = &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false, LocateMode::unique>;
         locate_fn           = &RSHash::locate_kmers<2, no_shapes, use_ht>;
         break;
 
     case 3:
         streaming_locate_fn = ahead ? &RSHash::streaming_locate_levels<3, no_shapes, use_ht, true> : &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false>;
+        shift_locate_fn     = &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false, LocateMode::shift>;
+        unique_locate_fn    = &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false, LocateMode::unique>;
         locate_fn           = &RSHash::locate_kmers<3, no_shapes, use_ht>;
         break;
 
     default:
-        streaming_locate_fn = nullptr;
+        streaming_locate_fn = shift_locate_fn = unique_locate_fn = nullptr;
         locate_fn = nullptr;
     }
 }
@@ -86,7 +94,7 @@ uint64_t RSHash::locate(const std::vector<mask128_t> &kmers, std::vector<uint64_
 
 template<int no_shapes, bool use_ht>
 inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_hi, const uint64_t kmer_rc, const uint64_t kmer_rc_hi,
-    std::vector<uint64_t> &positions, uint64_t &no_positions, const uint64_t active)
+    std::vector<uint64_t> &positions, uint64_t &no_positions, const uint64_t active, FirstHit *const first)
 {
     // without a last level: only the core lists (if any), the cores in the tables are not stored
     if(!store_last_level && !core_lists)
@@ -94,7 +102,10 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
 
     if constexpr (use_ht && no_shapes > 0) {
         if(core_lists) {
-            const CoreMap::Result result = core_map.query<false>({kmer, kmer_hi}, {kmer_rc, kmer_rc_hi}, active, no_positions);
+            uint64_t first_entry = ~uint64_t{0};
+            const CoreMap::Result result = core_map.query<false>({kmer, kmer_hi}, {kmer_rc, kmer_rc_hi}, active, no_positions, max_hits, first ? &first_entry : nullptr);
+            if(first && first_entry != ~uint64_t{0})
+                first->set(true, first_entry, 0);
             if(result != CoreMap::Result::in_tables || !store_last_level)
                 return result == CoreMap::Result::found;
         }
@@ -170,6 +181,8 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
                 uint64_t begin, end;
                 if(map(probes[i]).find(probes[i].key, begin, end)) {
                     map(probes[i]).values.prefetch(begin);
+                    if(first)
+                        first->set(true, map(probes[i]).values.access(begin), (int64_t) shapes.overlap - (int64_t) probes[i].dist);
                     lists[no_found] = {begin, end};
                     probes[no_found++] = probes[i];
                 }
@@ -196,6 +209,8 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
             const auto values = map(probes[i]).find(probes[i].key);
             if(values.empty())
                 continue;
+            if(first)
+                first->set(true, *values.begin(), (int64_t) shapes.overlap - (int64_t) probes[i].dist);
             if(probes[i].times * values.size() <= max_hits)
                 values.iterate(); // positions.push_back(...)
             no_positions += probes[i].times * values.size();
@@ -216,6 +231,8 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
             const size_t q = next_one(si[probe.j].data(), p + 1);
             const auto read = offsetsi[probe.j].get_reader();
             const uint64_t shift = shapes.overlap - probe.dist;
+            if(first)
+                first->set(false, read(p), shift);
             // the positions (of the kernel) are iterated over, but not reported
             if(probe.times * (q - p) <= max_hits)
                 for(size_t o = p; o < q; o++) do_not_optimize(read(o) + shift); // positions.push_back(...)
@@ -320,7 +337,7 @@ template<int level, int no_shapes, typename WindowAt, typename InSequence>
 inline bool RSHash::locate_windows(const uint64_t *offsets, const size_t no_minimiser,
     const QueryWindow &query, const uint64_t active,
     const size_t left_minimiser_pos, const size_t right_minimiser_pos,
-    std::vector<uint64_t> &positions, uint64_t &no_positions, WindowAt &&window_at, InSequence &&in_sequence)
+    std::vector<uint64_t> &positions, uint64_t &no_positions, WindowAt &&window_at, InSequence &&in_sequence, FirstHit *const first)
 {
     size_t span;
     if constexpr (level == 1)
@@ -393,6 +410,8 @@ inline bool RSHash::locate_windows(const uint64_t *offsets, const size_t no_mini
             }
 
             if(match) {
+                if(first)
+                    first->set(false, window_pos + shapes.overlap, 0);
                 do_not_optimize(window_pos + shapes.overlap); // position of the kernel, positions.push_back(...)
                 no_positions += match;
                 found = true;
@@ -446,7 +465,7 @@ inline void RSHash::kernel_of(const QueryWindow &window, uint64_t &kernel, uint6
 template<int l, int max_level, int no_shapes, bool ahead>
 inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel, const uint64_t kernel_rev,
     const QueryWindow &query, const uint64_t active, const uint64_t bucket,
-    std::vector<uint64_t> &positions, uint64_t &no_positions, uint64_t &found_kmers)
+    std::vector<uint64_t> &positions, uint64_t &no_positions, uint64_t &found_kmers, FirstHit *const first)
 {
     LocateLevel &c = levels[l - 1];
     if constexpr (l > 1 || !ahead) {
@@ -492,11 +511,11 @@ inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel,
                 else
                     return mask128_t{buffer[i*span + pos], 0};
             },
-            [&](const uint64_t pos, const uint64_t length) { return within_sequence(pos, length); });
+            [&](const uint64_t pos, const uint64_t length) { return within_sequence(pos, length); }, first);
         return true;
     }
     if constexpr (l < max_level)
-        return locate_on_levels<l + 1, max_level, no_shapes, ahead>(levels, kernel, kernel_rev, query, active, bucket, positions, no_positions, found_kmers);
+        return locate_on_levels<l + 1, max_level, no_shapes, ahead>(levels, kernel, kernel_rev, query, active, bucket, positions, no_positions, found_kmers, first);
     else
         return false;
 }
@@ -506,7 +525,11 @@ inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel,
 // windows and minimisers of blocks of the query are worked out before they are searched, and the lookups of the
 // minimisers are prefetched in two steps, all first steps before all second ones. for a small first level this costs
 // more than it saves, the windows are then worked out one by one
-template<int max_level, int no_shapes, bool use_ht, bool ahead>
+//
+// mode shift: a window that continues the match of the previous one in a unique run of the text is not searched, it has
+// this one hit (see unique_runs). mode unique: the query is a sequence of the text or its reverse complement, positions
+// gets the (padded) query windows that find nothing but themselves
+template<int max_level, int no_shapes, bool use_ht, bool ahead, RSHash::LocateMode mode>
 bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dna4> &query,
     std::vector<uint64_t> &positions, uint64_t &found_kmers, uint64_t &no_positions)
 {
@@ -560,26 +583,30 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
     for(int64_t i = 0; i < size - 1; i++)
         add_base();
 
+    FirstHit first_hit;
+    uint64_t window_hits = 0;   // of the window last searched
     auto search = [&](const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const uint64_t bucket) {
-        const uint64_t found_before = found_kmers;
-        // at the end of the window: none of its hits are kept if they are too many (set_max_hits)
-        struct Limit {
-            uint64_t &no_positions, &skipped;
-            const uint64_t before, max;
-            ~Limit() {
-                if(no_positions - before > max) [[unlikely]] {
-                    no_positions = before;
-                    skipped++;
-                }
-            }
-        } limit{no_positions, skipped_windows, no_positions, max_hits};
-        const bool on_level = locate_on_levels<1, max_level, no_shapes, ahead>(levels, kernel, kernel_rev, window, active, bucket, positions, no_positions, found_kmers);
+        const uint64_t found_before = found_kmers, positions_before = no_positions;
+        FirstHit *const first = mode == LocateMode::shift ? &first_hit : nullptr;
+        first_hit.found = false;
+        const bool on_level = locate_on_levels<1, max_level, no_shapes, ahead>(levels, kernel, kernel_rev, window, active, bucket, positions, no_positions, found_kmers, first);
         // with ll_always the last level for the other windows as well: its text windows are not on the levels, so their
         // positions are added, but a window counts once
         if((!on_level || ll_always) &&
-           locate_last_level<no_shapes, use_ht>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, positions, no_positions, active) &&
+           locate_last_level<no_shapes, use_ht>(window.value, window.value_hi, window.value_rev, window.value_rev_hi, positions, no_positions, active, first) &&
            found_kmers == found_before)
             found_kmers++;
+        window_hits = no_positions - positions_before;
+        if constexpr (mode == LocateMode::unique) {
+            // every shape finds the window itself
+            if(window_hits == std::max(no_shapes, 1) && (no_shapes == 0 || active == borders.all))
+                positions.push_back(w);
+        }
+        else if(window_hits > max_hits) [[unlikely]] {
+            // none of the hits are kept (set_max_hits)
+            no_positions = positions_before;
+            skipped_windows++;
+        }
     };
     auto active_placements = [&](const int64_t w) {
         if constexpr (no_shapes > 0) {
@@ -594,7 +621,109 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
             return ~uint64_t{0};
     };
 
-    if constexpr (!ahead) {
+    if constexpr (mode == LocateMode::shift) {
+        // the text window of the last match moves along with the query: its start, its orientation, and the number of
+        // windows since the query last matched it (then the text at the position continues in another way)
+        int64_t anchor = 0;
+        bool has_anchor = false, forward = true;
+        int64_t misses = 0;
+        // the run of unique_runs last looked up
+        uint64_t run_begin = 0, run_end = 0;
+        bool run_unique = false;
+        // the cover of the last set of placements that was not all of them (at the query ends)
+        uint64_t part_active = 0;
+        mask128_t part[2] = {};
+        const int64_t overlap = shapes.overlap, text_end = 32 * (int64_t) text.size() - 96;
+
+        for(int64_t w = 0; w < no_windows; w++) {
+            add_base();
+            const uint64_t active = active_placements(w);
+            if(!active) {
+                has_anchor = false;
+                continue;
+            }
+            bool at_anchor = false;
+            if(has_anchor) {
+                anchor += forward ? 1 : -1;
+                if(anchor < 0 || anchor > text_end)
+                    has_anchor = false;
+            }
+            if(has_anchor) {
+                // the query has to agree with the text on the care bases of all its placements, also of those of the
+                // other orientation: then it has the values of the text window, and its hits
+                const mask128_t *cover = shift_cover;
+                if(no_shapes > 0 && active != borders.all) {
+                    if(active != part_active) {
+                        part_active = active;
+                        for(const int f : {0, 1}) {
+                            part[f] = {0, 0};
+                            for(int s = 0; s < 2*no_shapes; s++)
+                                if((active >> s) & 1)
+                                    part[f] = {part[f].lo | placement_cover[s][f].lo, part[f].hi | placement_cover[s][f].hi};
+                        }
+                    }
+                    cover = part;
+                }
+                const uint64_t lo = get_word64(anchor) ^ (forward ? rolling.value : rolling.value_rev);
+                const uint64_t hi = size <= 32 ? 0 : get_word64(anchor + 32) ^ (forward ? rolling.value_hi : rolling.value_rev_hi);
+                at_anchor = ((lo & cover[forward].lo) | (hi & cover[forward].hi)) == 0;
+                if(at_anchor) {
+                    const uint64_t position = anchor + overlap;
+                    if(position < run_begin || position >= run_end) {
+                        const uint64_t i = unique_runs.rank(position + 1);
+                        run_unique = i & 1;
+                        run_begin = i > 0 ? unique_runs.select(i - 1) : 0;
+                        run_end = i < no_unique_ends ? unique_runs.select(i) : ~uint64_t{0};
+                    }
+                    // one hit for every placement of this orientation
+                    const uint64_t hits = no_shapes == 0 ? 1 : std::popcount(active & (forward ? 0x5555555555555555 : 0xAAAAAAAAAAAAAAAA));
+                    if(run_unique && hits > 0) {
+                        misses = 0;
+                        found_kmers++;
+                        shifted_windows++;
+                        do_not_optimize(position); // positions.push_back(...)
+                        if(hits <= max_hits) [[likely]]
+                            no_positions += hits;
+                        else
+                            skipped_windows++;
+                        for(auto &c : levels)
+                            c.rolling = false;
+                        continue;
+                    }
+                }
+            }
+
+            uint64_t kernel, kernel_rev;
+            kernel_of<no_shapes>(rolling, kernel, kernel_rev);
+            const QueryWindow window = rolling;
+            search(w, window, kernel, kernel_rev, active, 0);
+
+            if(at_anchor)
+                misses = 0;
+            else if(has_anchor && ++misses > size)
+                has_anchor = false;
+            // a match at (probably) one position, or the first one if there is no other candidate. a wrong anchor costs
+            // time only: the text there is always compared with the query
+            if(first_hit.found && (!has_anchor || (!at_anchor && window_hits <= std::max(no_shapes, 1)))) {
+                uint64_t position = first_hit.value;
+                if(first_hit.entry && position_bits > 0) {
+                    const PositionEntry entry = decode_entry(position, position_bits);
+                    position = endpoints.select(entry.sequence + 1) + entry.position;
+                }
+                position += first_hit.shift;
+                anchor = (int64_t) position - overlap;
+                has_anchor = anchor >= 0 && anchor <= text_end;
+                if(has_anchor) {
+                    const QueryWindow text_window{get_word64(anchor) & mask.lo, size <= 32 ? 0 : get_word64(anchor + 32) & mask.hi, 0, 0};
+                    uint64_t text_kernel, unused;
+                    kernel_of<no_shapes>(text_window, text_kernel, unused);
+                    forward = text_kernel == kernel;
+                    misses = 0;
+                }
+            }
+        }
+    }
+    else if constexpr (!ahead) {
         for(int64_t w = 0; w < no_windows; w++) {
             add_base();
             const uint64_t active = active_placements(w);
@@ -652,4 +781,118 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
     }
 
     return found_kmers > found_kmers_before;
+}
+
+
+bool RSHash::locate_shift(const seqan3::bitpacked_sequence<seqan3::dna4> &query,
+    std::vector<uint64_t> &positions, uint64_t &found_kmers, uint64_t &no_positions)
+{
+    if(!has_runs || ll_always)
+        throw std::runtime_error("locate_shift needs an index with unique runs and does not support ll_always");
+    return (this->*shift_locate_fn)(query, positions, found_kmers, no_positions);
+}
+
+
+void RSHash::initialise_shift()
+{
+    // the mask in the window of the other orientation
+    auto flip = [&](const mask128_t &m) {
+        const mask128_t c = crc128(m, window_size);
+        return mask128_t{(c.lo ^ windowmask.lo) & windowmask.lo, (c.hi ^ windowmask.hi) & windowmask.hi};
+    };
+    if(number_shapes == 0) {
+        shift_cover[0] = shift_cover[1] = windowmask;
+        return;
+    }
+    shift_cover[0] = shift_cover[1] = {0, 0};
+    for(int i = 0; i < number_shapes; i++) {
+        const mask128_t fwd = shapes.shapes[i].w_mask, rev = shapes.shapes[i].w_mask_rev;
+        placement_cover[2*i][0] = flip(fwd);
+        placement_cover[2*i][1] = fwd;
+        placement_cover[2*i + 1][0] = rev;
+        placement_cover[2*i + 1][1] = flip(rev);
+        for(int s = 2*i; s < 2*i + 2; s++)
+            for(const int f : {0, 1})
+                shift_cover[f] = {shift_cover[f].lo | placement_cover[s][f].lo, shift_cover[f].hi | placement_cover[s][f].hi};
+    }
+}
+
+
+void RSHash::build_unique_runs(const unsigned threads)
+{
+    if(!loc || threshold > 0 || !store_last_level || custom_ll_shapes)
+        throw std::runtime_error("the unique runs need an index with --loc, without -t, --no-last-level and --ht-shape");
+
+    // the sequences, long ones in pieces. they overlap, so that every window lies in one of them with all its placements
+    constexpr uint64_t piece = uint64_t{1} << 20;
+    const uint64_t pad = 2 * window_size + 8;
+    std::vector<std::pair<uint64_t, uint64_t>> pieces;
+    const uint64_t no_sequences = endpoints.rank(endpoints.size()) - 2;   // endpoints: 0, the starts, the end of the last
+    for(uint64_t i = 0; i < no_sequences; i++) {
+        uint64_t begin = endpoints.select(i + 1);
+        const uint64_t end = endpoints.select(i + 2);
+        for(; begin + piece + pad < end; begin += piece)
+            pieces.push_back({begin, begin + piece + pad});
+        pieces.push_back({begin, end});
+    }
+
+    // bit p: the window with its kernel at p is unique, also its reverse complement
+    std::vector<uint64_t> unique[2];
+    for(auto &bits : unique)
+        bits.assign(text.size() / 2 + 2, 0);
+    // a window with more hits is not unique, its lists are not read
+    const uint64_t saved_max_hits = max_hits;
+    max_hits = std::max(number_shapes, 1);
+    const int64_t pad_left = number_shapes > 0 ? borders.pad_left : 0;
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        std::vector<uint64_t> windows;
+        for(size_t first; (first = next.fetch_add(16)) < pieces.size();) {
+            for(size_t j = first; j < std::min(first + 16, pieces.size()); j++) {
+                const auto [begin, end] = pieces[j];
+                const uint64_t length = end - begin;
+                for(const bool reverse : {false, true}) {
+                    seqan3::bitpacked_sequence<seqan3::dna4> query;
+                    query.resize(length);
+                    for(uint64_t i = 0; i < length; i++) {
+                        const uint64_t p = reverse ? end - 1 - i : begin + i;
+                        const uint8_t base = (text[p >> 5] >> (2 * (p & 31))) & 3;
+                        query[i] = seqan3::dna4{}.assign_rank(reverse ? base ^ 3 : base);
+                    }
+                    windows.clear();
+                    uint64_t found = 0, no_positions = 0;
+                    (this->*unique_locate_fn)(query, windows, found, no_positions);
+                    for(const uint64_t w : windows) {
+                        const int64_t start = (int64_t) w - pad_left;   // within the query
+                        const uint64_t p = (reverse ? (int64_t) end - start - (int64_t) window_size : (int64_t) begin + start) + shapes.overlap;
+                        std::atomic_ref(unique[reverse][p >> 6]).fetch_or(uint64_t{1} << (p & 63), std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    };
+    {
+        std::vector<std::jthread> workers;
+        for(unsigned t = 1; t < threads; t++)
+            workers.emplace_back(work);
+        work();
+    }
+    max_hits = saved_max_hits;
+
+    std::vector<uint64_t> ends;
+    uint64_t previous = 0, no_unique = 0;
+    for(size_t i = 0; i < unique[0].size(); i++) {
+        const uint64_t both = unique[0][i] & unique[1][i];
+        no_unique += std::popcount(both);
+        for(uint64_t changes = both ^ ((both << 1) | previous); changes; changes &= changes - 1)
+            ends.push_back(64 * i + std::countr_zero(changes));
+        previous = both >> 63;
+    }
+    if(previous)
+        ends.push_back(64 * unique[0].size());
+    no_unique_ends = ends.size();
+    unique_runs = sux::bits::EliasFano<sux::util::AllocType::MALLOC>(std::move(ends), 64 * unique[0].size() + 1);
+    has_runs = true;
+    std::cout << "unique windows: " << no_unique << " in " << no_unique_ends / 2 << " runs, "
+              << (double) unique_runs.bitCount() / (32 * text.size()) << " bits/base\n";
 }

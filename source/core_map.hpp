@@ -182,7 +182,8 @@ struct CoreMap {
     // looks up the query window (and its reverse complement), active: the placements within the query. every matching
     // (position, shape) is added to no_positions; with first, the search stops at the first one
     template<bool first>
-    Result query(const mask128_t &window, const mask128_t &window_rc, const uint64_t active, uint64_t &no_positions) const
+    Result query(const mask128_t &window, const mask128_t &window_rc, const uint64_t active, uint64_t &no_positions,
+        const uint64_t max_hits = ~uint64_t{0}, uint64_t *const first_entry = nullptr) const
     {
         const uint64_t core = pext128(window, core_mask), core_rc = pext128(window_rc, core_mask);
         uint64_t offset, end;
@@ -236,8 +237,13 @@ struct CoreMap {
             }
             if(any) {
                 _mm512_store_si512(entries, unpack_positions.load(j, size));
+                if(first_entry && *first_entry == ~uint64_t{0})
+                    *first_entry = entries[std::countr_zero(any)];
                 for(; any; any &= any - 1)
                     do_not_optimize(entries[std::countr_zero(any)]); // entry of the core, positions.push_back(...)
+                // the hits are not kept, the rest of the list is not read
+                if(matches > max_hits) [[unlikely]]
+                    break;
             }
         }
 #else
@@ -249,8 +255,12 @@ struct CoreMap {
             if(m) {
                 if constexpr (first)
                     return Result::found;
+                if(first_entry && *first_entry == ~uint64_t{0})
+                    *first_entry = positions.access(j);
                 do_not_optimize(positions.access(j)); // entry of the core, positions.push_back(...)
                 matches += m;
+                if(matches > max_hits) [[unlikely]]
+                    break;
             }
         }
 #endif

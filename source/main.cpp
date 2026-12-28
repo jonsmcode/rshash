@@ -41,6 +41,8 @@ struct cmd_arguments {
     bool first{false};
     bool ll_always{false};
     uint64_t max_hits{0};
+    bool shift{false};
+    unsigned shift_threads{1};
     bool threads{true};
     uint64_t core_limit{3000};
     bool core_bitvectors{false};
@@ -51,7 +53,7 @@ struct cmd_arguments {
 
 void initialise_argument_parser(sharg::parser &parser, cmd_arguments &args)
 {
-    parser.add_positional_option(args.cmd, sharg::config{.description = "command options: build, lookup, locate, bench"});
+    parser.add_positional_option(args.cmd, sharg::config{.description = "command options: build, lookup, locate, bench, unique (adds the unique runs for locate --shift to an index)"});
     parser.add_option(args.i, sharg::config{.short_id = 'i', .long_id = "input", .description = "provide input file"});
     parser.add_option(args.q, sharg::config{.short_id = 'q', .long_id = "query", .description = "provide query file"});
     parser.add_option(args.d, sharg::config{.short_id = 'd', .long_id = "dict", .description = "provide dict file"});
@@ -69,6 +71,8 @@ void initialise_argument_parser(sharg::parser &parser, cmd_arguments &args)
     parser.add_flag(args.no_last_level, sharg::config{.long_id = "no-last-level", .description = "do not store the k-mers/shapes with frequent minimisers on all levels (no last level, not exact). locate with shapes and core lists (--core-limit > 0): only the core lists are kept, the shapes of the cores in the tables are dropped"});
     parser.add_flag(args.ll_always, sharg::config{.long_id = "ll-always", .description = "lookup/locate/bench: also look up the last level (hash table shapes) for the windows that are not found on the levels, not only for those whose kernel is frequent on all levels. a window is found if a shape matches at a text window with an infrequent kernel or a hash table shape at a text window with a frequent kernel"});
     parser.add_option(args.max_hits, sharg::config{.long_id = "max-hits", .description = "locate: report no positions of a k-mer/shape window with more than this many, their position lists are not read (skipped windows still count as found); 0: no limit"});
+    parser.add_flag(args.shift, sharg::config{.long_id = "shift", .description = "build: also find the unique runs of the text. locate (index with unique runs): do not search the windows that continue the match of the previous window in a unique run"});
+    parser.add_option(args.shift_threads, sharg::config{.long_id = "shift-threads", .description = "build --shift, unique: threads to find the unique runs"});
     parser.add_flag(args.first, sharg::config{.long_id = "first", .description = "lookup: stop the search in a query at its first found k-mer/shape"});
     parser.add_option(args.threads, sharg::config{.long_id = "threads", .description = "build the last level with one thread per structure (2 per shape)"});
     parser.add_option(args.core_limit, sharg::config{.long_id = "core-limit", .description = "build with shapes: the cores (the part all shapes share) with frequent minimisers on all levels are stored with lists of their positions (without --loc: of their distinct flanks) if the list has at most this many entries, the shapes of the other cores in hash tables, or with --core-bitvectors in bitvectors (larger, but no list has to be scanned). 0: all shapes in hash tables"});
@@ -105,7 +109,7 @@ int check_arguments(sharg::parser &parser, cmd_arguments &args) {
         if(!parser.is_option_set('q'))
             throw sharg::user_input_error("provide query file.");
     }
-    else if(args.cmd != "bench")
+    else if(args.cmd != "bench" && args.cmd != "unique")
         throw sharg::user_input_error("illegal command");
     return 0;
 }
@@ -127,6 +131,27 @@ size_t load_file(const std::filesystem::path &filepath,
         max_length = std::max(max_length, record.sequence().size());
     }
     return max_length;
+}
+
+// finds the unique runs of the text of an index and stores them with it
+int add_unique_runs(const cmd_arguments &args)
+{
+    std::cout << "finding unique runs...\n";
+    RSHash index = RSHash();
+    index.load(args.d);
+    try {
+        index.build_unique_runs(args.shift_threads);
+    }
+    catch(std::runtime_error const &e) {
+        std::cerr << "[ERROR] " << e.what() << '\n';
+        return -1;
+    }
+    // the old index is only replaced by a complete new one
+    std::filesystem::path temporary = args.d;
+    temporary += ".tmp";
+    index.save(temporary);
+    std::filesystem::rename(temporary, args.d);
+    return 0;
 }
 
 int main(int argc, char** argv)
@@ -171,7 +196,11 @@ int main(int argc, char** argv)
         index.set_core_bitvector_index(!args.core_hash_index);
         index.build(text);
         index.save(args.d);
+        if(args.shift)
+            return add_unique_runs(args);
     }
+    else if(args.cmd == "unique")
+        return add_unique_runs(args);
     else if(args.cmd == "lookup")
     {
         std::cout << "loading queries...\n";
@@ -243,6 +272,11 @@ int main(int argc, char** argv)
         if(args.max_hits > 0)
             index.set_max_hits(args.max_hits);
 
+        if(args.shift && (!index.has_unique_runs() || args.ll_always)) {
+            std::cerr << "--shift needs an index with unique runs (build --shift, unique) and cannot be combined with --ll-always\n";
+            return -1;
+        }
+
         std::cout << "locating...\n";
         uint64_t found_positions = 0;
         uint64_t found_kmers = 0;
@@ -252,7 +286,8 @@ int main(int argc, char** argv)
         // positions.reserve(max_query_length*max_kmer_freq);
         std::chrono::high_resolution_clock::time_point t_start = std::chrono::high_resolution_clock::now();
         for (const auto &query : queries) {
-            found_queries += index.streaming_locate(query, positions, found_kmers, found_positions);
+            found_queries += args.shift ? index.locate_shift(query, positions, found_kmers, found_positions)
+                                        : index.streaming_locate(query, positions, found_kmers, found_positions);
             kmers += index.query_windows(query.size());
             // positions.clear();
         }
@@ -266,6 +301,8 @@ int main(int argc, char** argv)
         std::cout << "num_reads = " << queries.size() << '\n';
         std::cout << "num_positive_kmers = " << found_kmers << " (" << (double) found_kmers/kmers*100 << "%)\n";
         std::cout << "num_positions = " << found_positions << '\n';
+        if(args.shift)
+            std::cout << "num_shifted_kmers = " << index.no_shifted_windows() << '\n';
         if(args.max_hits > 0)
             std::cout << "num_skipped_kmers = " << index.no_skipped_windows() << '\n';
         std::cout << "time_per_kmer = " << ns_per_kmer << '\n';

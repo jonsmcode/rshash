@@ -149,8 +149,33 @@ private:
     std::vector<bits::compact_vector> offsetsi;
     sux::bits::EliasFano<sux::util::AllocType::MALLOC> endpoints;
     std::vector<uint64_t> text;
+    // for locate_shift, only set by indexes built with set_shift or after build_unique_runs(). even entries: the first
+    // position (of the kernel) of a run of text windows that are unique, odd entries: the first one after it.
+    // a text window is unique if the locate of it, and of its reverse complement, finds nothing but the window itself
+    sux::bits::EliasFano<sux::util::AllocType::MALLOC> unique_runs{std::vector<uint64_t>{}, 1};
+    uint64_t no_unique_ends = 0;   // entries of unique_runs
+    bool has_runs = false;
+    // the first hit of a window (only recorded for the shift): the position of its kernel in the text is value + shift,
+    // where value is a text position or an entry of the last level (sequence, position)
+    struct FirstHit {
+        bool found = false, entry = false;
+        uint64_t value = 0;
+        int64_t shift = 0;
+
+        inline void set(const bool is_entry, const uint64_t v, const int64_t s) {
+            if(!found)
+                *this = {true, is_entry, v, s};
+        }
+    };
+    // what a streaming locate does: count all positions, the same with skipped searches (locate_shift), or mark the
+    // unique windows of a text sequence (build_unique_runs)
+    enum class LocateMode { all, shift, unique };
+    // the care bases of all placements, of both orientations: in the text window that matches the reverse complement of
+    // the query ([0]) or the query ([1]); and the same for every placement (2i: shape i forward, 2i+1: reverse)
+    mask128_t shift_cover[2] = {}, placement_cover[8][2] = {};
     // see set_max_hits
     uint64_t max_hits = ~uint64_t{0}, skipped_windows = 0;
+    uint64_t shifted_windows = 0;   // windows locate_shift did not search
     // not stored: bit b is set if a sequence starts or ends at a text position in [64b, 64b + 64)
     std::vector<uint64_t> boundary_blocks;
     // not stored: the bases all shapes compare (forward and reverse placements)
@@ -158,6 +183,7 @@ private:
     // size in bits of r1 from which the locate works out the minimisers of a query ahead and prefetches them: r1 does
     // not fit into the cache
     static constexpr uint64_t prefetch_min_bits = uint64_t{1} << 29;
+    void initialise_shift();
     using StreamingLookupFn = bool (RSHash::*)(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
     using LookupFn = uint64_t (RSHash::*)(const std::vector<mask128_t> &);
     StreamingLookupFn streaming_lookup_fn = nullptr;
@@ -165,7 +191,7 @@ private:
     LookupFn lookup_fn = nullptr;
     using StreamingLocateFn = bool (RSHash::*)(const seqan3::bitpacked_sequence<seqan3::dna4>&, std::vector<uint64_t> &, uint64_t &, uint64_t &);
     using LocateFn = uint64_t (RSHash::*)(const std::vector<mask128_t> &, std::vector<uint64_t>&, uint64_t &);
-    StreamingLocateFn streaming_locate_fn = nullptr;
+    StreamingLocateFn streaming_locate_fn = nullptr, shift_locate_fn = nullptr, unique_locate_fn = nullptr;
     LocateFn locate_fn = nullptr;
     template<int level, typename MinimizerT>
     inline void filter_freq_minimizers(std::vector<MinimizerT> &minimizers,
@@ -223,7 +249,7 @@ private:
     template<int no_shapes, bool use_ht, bool locate>
     inline bool lookup_last_level(const uint64_t, const uint64_t, const uint64_t, const uint64_t, const uint64_t active = ~uint64_t{0});
     template<int no_shapes, bool use_ht>
-    inline bool locate_last_level(const uint64_t, const uint64_t, const uint64_t, const uint64_t, std::vector<uint64_t>&, uint64_t&, const uint64_t active = ~uint64_t{0});
+    inline bool locate_last_level(const uint64_t, const uint64_t, const uint64_t, const uint64_t, std::vector<uint64_t>&, uint64_t&, const uint64_t active = ~uint64_t{0}, FirstHit * = nullptr);
     template<int no_shapes>
     inline bool extend_in_text(uint64_t&, uint64_t, uint64_t, bool, const uint64_t, const uint64_t, uint64_t*, uint64_t*, uint64_t&, uint64_t&);
     const inline uint64_t get_word64(uint64_t pos);
@@ -248,8 +274,8 @@ private:
         uint64_t *offsets = nullptr, *buffer = nullptr;
     };
     template<int l, int max_level, int no_shapes, bool ahead>
-    inline bool locate_on_levels(LocateLevel *, const uint64_t, const uint64_t, const QueryWindow &, const uint64_t, const uint64_t, std::vector<uint64_t> &, uint64_t &, uint64_t &);
-    template<int max_level, int no_shapes, bool use_ht, bool ahead>
+    inline bool locate_on_levels(LocateLevel *, const uint64_t, const uint64_t, const QueryWindow &, const uint64_t, const uint64_t, std::vector<uint64_t> &, uint64_t &, uint64_t &, FirstHit * = nullptr);
+    template<int max_level, int no_shapes, bool use_ht, bool ahead, LocateMode mode = LocateMode::all>
     bool streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dna4>&, std::vector<uint64_t>&, uint64_t &, uint64_t &);
     template<int no_shapes, bool use_ht, bool locate>
     uint64_t lookup1(const std::vector<mask128_t> &);
@@ -260,7 +286,7 @@ private:
     template<int no_shapes, typename InSequence>
     inline uint64_t match_window(const uint64_t, const uint64_t, const uint64_t, const bool, const bool, const QueryWindow &, const uint64_t, InSequence &&);
     template<int level, int no_shapes, typename WindowAt, typename InSequence>
-    inline bool locate_windows(const uint64_t *, const size_t, const QueryWindow &, const uint64_t, const size_t, const size_t, std::vector<uint64_t> &, uint64_t &, WindowAt &&, InSequence &&);
+    inline bool locate_windows(const uint64_t *, const size_t, const QueryWindow &, const uint64_t, const size_t, const size_t, std::vector<uint64_t> &, uint64_t &, WindowAt &&, InSequence &&, FirstHit * = nullptr);
     template<int level, int no_shapes>
     inline bool locate_offsets(uint64_t *, const size_t, const size_t, const QueryWindow &, const uint64_t, const size_t, const size_t, std::vector<uint64_t> &, uint64_t &);
     template<int max_level, int no_shapes, bool use_ht>
@@ -409,6 +435,7 @@ public:
     // the streaming locate reports no positions for windows with more than max hits (they still count as found), their
     // lists on the last level are not read
     void set_max_hits(uint64_t max) { max_hits = max; }
+    uint64_t no_shifted_windows() const { return shifted_windows; }
     uint64_t no_skipped_windows() const { return skipped_windows; }
     // other shapes for the last level hash tables than the shapes (before build): each is centred in the aligned
     // window of the shapes (k-mers: the k-mer), see centre_shape
@@ -447,6 +474,12 @@ public:
     void build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&);
     bool streaming_lookup(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
     bool first_hit_lookup(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
+    // finds the unique runs of the text (see unique_runs), for locate_shift. they are saved with the index
+    void build_unique_runs(unsigned threads);
+    bool has_unique_runs() const { return has_runs; }
+    uint64_t no_unique_runs() const { return no_unique_ends / 2; }
+    // streaming_locate without searching the windows that continue the match of the previous window in a unique run
+    bool locate_shift(const seqan3::bitpacked_sequence<seqan3::dna4>&, std::vector<uint64_t>&, uint64_t&, uint64_t&);
     bool streaming_locate(const seqan3::bitpacked_sequence<seqan3::dna4>&, std::vector<uint64_t>&, uint64_t&, uint64_t&);
     int save(const std::filesystem::path&);
     int load(const std::filesystem::path&);

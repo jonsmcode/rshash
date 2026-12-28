@@ -411,6 +411,14 @@ int main(int argc, char **argv)
             const uint64_t index_size = std::filesystem::file_size(index_file);
             RSHash index;
             index.load(index_file);
+            // the unique runs for locate_shift, stored with the index
+            const bool shift = loc && t == 0;
+            if (shift) {
+                index.build_unique_runs(2);
+                index.save(index_file);
+                index = RSHash();
+                index.load(index_file);
+            }
             std::cout.rdbuf(cout_buf);
 
             Failure fail;
@@ -451,6 +459,24 @@ int main(int argc, char **argv)
                     if (found_kmers != ref_found || no_positions != ref_positions)
                         fail.report(label.str() + " read " + std::to_string(qi) + ": streaming locate found " + std::to_string(found_kmers) + "/" + std::to_string(no_positions) +
                                     " positions, reference " + std::to_string(ref_found) + "/" + std::to_string(ref_positions));
+                }
+
+                if (shift) {
+                    uint64_t found_kmers = 0, no_positions = 0;
+                    index.locate_shift(query, positions, found_kmers, no_positions);
+                    if (found_kmers != ref_found || no_positions != ref_positions)
+                        fail.report(label.str() + " read " + std::to_string(qi) + ": locate with shift found " + std::to_string(found_kmers) + "/" + std::to_string(no_positions) +
+                                    " positions, reference " + std::to_string(ref_found) + "/" + std::to_string(ref_positions));
+                    // the same windows are left out with a limit of the hits
+                    for (const uint64_t max_hits : {1, 5}) {
+                        uint64_t found[2] = {0, 0}, kept[2] = {0, 0};
+                        index.set_max_hits(max_hits);
+                        index.streaming_locate(query, positions, found[0], kept[0]);
+                        index.locate_shift(query, positions, found[1], kept[1]);
+                        index.set_max_hits(~uint64_t{0});
+                        if (found[0] != found[1] || kept[0] != kept[1] || found[0] != ref_found)
+                            fail.report(label.str() + " read " + std::to_string(qi) + ": shift differs with max hits " + std::to_string(max_hits));
+                    }
                 }
 
                 // single windows of the query (all placements, as rshash bench)
@@ -516,7 +542,7 @@ int main(int argc, char **argv)
 
             total_runs++;
             total_failures += fail.count > 0;
-            std::cout << (fail.count ? "FAIL " : "ok   ") << label.str() << "  windows=" << windows_total << " found=" << ref_found_total
+            std::cout << (fail.count ? "FAIL " : "ok   ") << label.str() << "  windows=" << windows_total << " shifted=" << index.no_shifted_windows() / 3 << " found=" << ref_found_total
                       << " positions=" << ref_positions_total << " index=" << index_size << "B" << (fail.count ? "  mismatches=" + std::to_string(fail.count) : "") << std::endl;
         }
     }

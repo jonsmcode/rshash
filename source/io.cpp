@@ -169,6 +169,9 @@ int RSHash::save(const std::filesystem::path &filepath) {
     if(core_lists)
         archive(core_map, canonical_bitvectors, bitvectors);
     archive(position_bits);
+    // only stored if there are any (see unique_runs)
+    if(has_runs)
+        archive(no_unique_ends, unique_runs);
 
     out.close();
     return 0;
@@ -240,6 +243,9 @@ int RSHash::load(const std::filesystem::path &filepath) {
     position_bits = 0;
     if(in.peek() != std::ifstream::traits_type::eof())
         archive(position_bits);
+    has_runs = in.peek() != std::ifstream::traits_type::eof();
+    if(has_runs)
+        archive(no_unique_ends, unique_runs);
     in.close();
 
     this->s1_select = sux::bits::SimpleSelect(reinterpret_cast<uint64_t*>(s1.data()), s1.size(), 3);
@@ -253,6 +259,7 @@ int RSHash::load(const std::filesystem::path &filepath) {
     initialise_lookupfn();
     if(loc)
         initialise_locatefn();
+        initialise_shift();
     
     std::cout << "loaded index...\n";
 
