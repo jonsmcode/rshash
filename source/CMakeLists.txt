@@ -11,3 +11,8 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(gtl)
 target_link_libraries(rshash PRIVATE seqan3::seqan3 sharg::sharg gtl)
+
+option(RSHASH_VECTOR_LISTS "locate: unpack eight entries of a position list at once (see iterate_entries)" OFF)
+if(RSHASH_VECTOR_LISTS)
+    target_compile_definitions(rshash PRIVATE RSHASH_VECTOR_LISTS)
+endif()

@@ -45,10 +45,13 @@ struct Unpack8 {
 
 // computes every entry [begin, end) of a list, one by one: for timing the iteration over located positions without
 // reporting them. a function of its own, within the large locate functions the address and mask of the vector would be
-// spilled and loaded again for every entry (see do_not_optimize)
+// spilled and loaded again for every entry (see do_not_optimize).
+// one by one is what the reference hash table (test/hashtable.cpp) and the Rust version do, too. with
+// RSHASH_VECTOR_LISTS eight entries are unpacked at once: faster, but the times of long lists (cod) are then not
+// comparable with theirs
 [[gnu::noinline]] static void iterate_entries(const bits::compact_vector &values, uint64_t begin, const uint64_t end)
 {
-#ifdef CORE_MAP_AVX512
+#if defined(CORE_MAP_AVX512) && defined(RSHASH_VECTOR_LISTS)
     if(end - begin >= 16 && values.width() <= 57) {
         // all constants in registers: the members of unpack would be loaded again after every do_not_optimize
         const Unpack8 unpack(values, begin);
