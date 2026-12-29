@@ -35,7 +35,16 @@ struct Range {
     uint32_t length;
 };
 
-typedef std::pair<uint64_t, uint32_t> MinimizerInfo32;
+// 12 bytes, a std::pair would be padded to 16
+#pragma pack(push, 4)
+struct MinimizerInfo32 {
+    uint64_t first;
+    uint32_t second;
+    MinimizerInfo32() = default;
+    MinimizerInfo32(const uint64_t minimizer, const uint64_t position) : first(minimizer), second(static_cast<uint32_t>(position)) {}
+};
+#pragma pack(pop)
+static_assert(sizeof(MinimizerInfo32) == 12);
 typedef std::pair<uint64_t, uint64_t> MinimizerInfo64;
 
 struct RadixTraitsMinimizer32 {
@@ -51,11 +60,13 @@ struct RadixTraitsMinimizer32 {
 
 struct RadixTraitsMinimizer64 {
     static const int nBytes = 16;
-    int kth_byte(const MinimizerInfo64 &x, int k) {
+    template <typename MinimizerT>
+    int kth_byte(const MinimizerT &x, int k) {
     	if (k >= 8) return x.first >> ((k - 8) * 8) & 0xFF;
     	return x.second >> (k * 8) & 0xFF;
     }
-    bool compare(const MinimizerInfo64 &x, const MinimizerInfo64 &y) {
+    template <typename MinimizerT>
+    bool compare(const MinimizerT &x, const MinimizerT &y) {
     	return x.first < y.first;
     }
 };

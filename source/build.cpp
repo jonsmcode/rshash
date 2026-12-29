@@ -2,6 +2,7 @@
 #include "minimiser_views.hpp"
 #include "kxsort.h"
 #include <optional>
+#include <atomic>
 #include <thread>
 
 
@@ -129,6 +130,17 @@ inline uint64_t RSHash::get_minimizers(const std::vector<seqan3::bitpacked_seque
     // in the order of the bitvector
     const Scramble scramble = level_scramble(level);
     std::vector<MinimizerT> minimizers;
+    {
+        // space for the expected number (random minimisers: 2 of w + 1 positions) and a bit more: growing the vector
+        // would need up to three times the space for a moment. memory that is not used is not touched
+        const uint64_t m = level == 1 ? m1 : level == 2 ? m2 : m3;
+        uint64_t bases = 0;
+        if constexpr (level == 1)
+            for(const auto &sequence : sequences) bases += sequence.size();
+        else
+            for(const auto &skmer : skmers) bases += skmer.end - skmer.start;
+        minimizers.reserve(bases * 2 / (k - m + 2) * 21 / 20 + 1024);
+    }
     if constexpr (level == 1) {
         uint64_t length = 32;
         for(auto & sequence : sequences) {
@@ -172,7 +184,7 @@ inline uint64_t RSHash::get_minimizers(const std::vector<seqan3::bitpacked_seque
     std::vector<uint64_t> tmp(raw, raw + no_minimizers);
     unfreq_minimizers.swap(tmp);
 
-    minimizers.clear();
+    std::vector<MinimizerT>().swap(minimizers);
 
     if constexpr (level == 1)
         builder.build(offsets1);
@@ -511,6 +523,10 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
     const std::vector<SkmerInfo> &freq_skmers, const Counts &counts, const EntryEncoder &encoder, const bool lookup_only)
 {
     std::vector<KeyValue> cores;
+    size_t no_core_positions = 0;
+    for(const auto &skmer_info : freq_skmers)
+        no_core_positions += skmer_info.end - skmer_info.start - k + 1;
+    cores.reserve(no_core_positions);
     for(const auto &skmer_info : freq_skmers) {
         uint64_t pos = endpoints.select(skmer_info.seq_id + 1) + skmer_info.start;
         auto skmer = input[skmer_info.seq_id] | std::views::drop(skmer_info.start) | std::views::take(skmer_info.end - skmer_info.start);
@@ -697,6 +713,8 @@ std::vector<KeyValue> RSHash::core_shapes(const std::vector<uint64_t> &core_posi
 {
     const Shape64 &shape = ll_shapes[i];
     std::vector<KeyValue> pairs;
+    // (at most; memory that is not used is not touched)
+    pairs.reserve(core_positions.size() * (canonical && shape.w_rev_dist_right != shape.w_dist_right ? 2 : 1));
     uint64_t start;
     mask128_t bases;
     for(const uint64_t pos : core_positions) {
@@ -826,22 +844,33 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
     // (bitvectors: with scrambled keys)
     auto collect_sorted = [&](const size_t j, const Scramble f = {}) {
         std::vector<KeyValue> pairs;
+        if(no_ll_shapes == 0) {
+            size_t n = 0;
+            for(const auto &skmer : freq_skmers)
+                n += skmer.end - skmer.start - window_size + 1;
+            pairs.reserve(n);
+        }
         process_structure(j, [&](uint64_t key, uint64_t pos) { pairs.push_back({f(key), pos}); });
         sort_unique(pairs);
         return pairs;
     };
 
-    // runs task(j) for all structures, one thread each if parallel_last_level
+    // runs task(j) for all structures, a few at a time if parallel_last_level
     auto for_each_structure = [&](auto &&task) {
         if(!parallel_last_level) {
             for(size_t j = 0; j < no_structures; j++)
                 task(j);
             return;
         }
+        // not all at once: each one sorts 16 bytes per position, for all of them this was the peak memory of the build
+        constexpr size_t max_workers = 3;
+        const size_t no_workers = std::min(no_structures, max_workers);
+        std::atomic<size_t> next = 0;
+        auto work = [&]() { for(size_t j; (j = next++) < no_structures;) task(j); };
         std::vector<std::jthread> workers;
-        for(size_t j = 1; j < no_structures; j++)
-            workers.emplace_back([&task, j]() { task(j); });
-        task(0);
+        for(size_t t = 1; t < no_workers; t++)
+            workers.emplace_back(work);
+        work();
     };
 
     if(use_ht) {
@@ -1011,11 +1040,11 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
     // no minimiser on this level (e.g. a threshold <= the minimiser occurrences): an empty structure as for an unused
     // level, the upper bits of an empty Elias-Fano would take M1 bits
     r1 = ScrambledSet(minimizers1, minimizers1.empty() ? 1 : M1, level_scramble(1));
-    minimizers1.clear();
+    std::vector<uint64_t>().swap(minimizers1);
 
     std::cout << "mark skmers1...\n";
     mark_occurences<1>(no_skmers1, minimizers1_occurences);
-    minimizers1_occurences.clear();
+    std::vector<uint16_t>().swap(minimizers1_occurences);
 
     std::cout << "get frequent skmers...\n";
     size_t freq_kmers;
@@ -1035,17 +1064,16 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
         std::cout << "build R_2...\n";
         const uint64_t M2 = 1ULL << (m2+m2);
         r2 = ScrambledSet(minimizers2, minimizers2.empty() ? 1 : M2, level_scramble(2));
-        minimizers2.clear();
+        std::vector<uint64_t>().swap(minimizers2);
 
         std::cout << "mark skmers2...\n";
         mark_occurences<2>(no_skmers2, minimizers2_occurences);
-        minimizers2_occurences.clear();
+        std::vector<uint16_t>().swap(minimizers2_occurences);
 
         std::cout << "get frequent skmers...\n";
         std::vector<SkmerInfo> freq_skmers2;
         freq_kmers = get_frequent_skmers<2>(input, freq_skmers, freq_skmers2);
-        freq_skmers.clear();
-        freq_skmers = freq_skmers2;
+        freq_skmers = std::move(freq_skmers2);
     }
 
     if(level > 2)
@@ -1062,17 +1090,16 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
         std::cout << "build R_3...\n";
         const uint64_t M3 = 1ULL << (m3+m3);
         r3 = ScrambledSet(minimizers3, minimizers3.empty() ? 1 : M3, level_scramble(3));
-        minimizers3.clear();
+        std::vector<uint64_t>().swap(minimizers3);
 
         std::cout << "mark skmers3...\n";
         mark_occurences<3>(no_skmers3, minimizers3_occurences);
-        minimizers3_occurences.clear();
+        std::vector<uint16_t>().swap(minimizers3_occurences);
 
         std::cout << "get frequent skmers...\n";
         std::vector<SkmerInfo> freq_skmers3;
         freq_kmers = get_frequent_skmers<3>(input, freq_skmers, freq_skmers3);
-        freq_skmers.clear();
-        freq_skmers = freq_skmers3;
+        freq_skmers = std::move(freq_skmers3);
     }
 
     // print_freq_skmers(input, freq_skmers);
