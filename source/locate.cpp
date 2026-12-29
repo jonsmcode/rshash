@@ -977,8 +977,12 @@ void RSHash::find_last_minimisers(const size_t no_parts, const KernelParts &kern
     }
 
     const uint64_t m = l == 1 ? m1 : l == 2 ? m2 : m3;
+    const Scramble scramble = level_scramble(l);
+    for(auto &minimiser : minimisers)
+        minimiser = scramble(minimiser);
+    std::sort(minimisers.begin(), minimisers.end());
     // an empty set gets a universe of size 1, it would be stored as a bitmap of the universe
-    last_minimisers = sux::bits::EliasFano<sux::util::AllocType::MALLOC>(minimisers, minimisers.empty() ? 1 : uint64_t{1} << (2*m));
+    last_minimisers = ScrambledSet(minimisers, minimisers.empty() ? 1 : uint64_t{1} << (2*m), scramble);
 }
 
 

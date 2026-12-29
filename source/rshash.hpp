@@ -200,7 +200,7 @@ private:
     void initialise_shift();
     // locate: the minimisers (of the deepest level) of the kernels on the last level, worked out when loading. a kernel
     // with another minimiser is not in the text, its lookup in the tables is skipped
-    sux::bits::EliasFano<sux::util::AllocType::MALLOC> last_minimisers{std::vector<uint64_t>{}, 1};
+    ScrambledSet last_minimisers{std::vector<uint64_t>{}, 1};
     bool filter_last_level = false;
     // calls add(kernel) for a part of the kernels of the last level
     using KernelParts = std::function<void(size_t part, const std::function<void(uint64_t)> &add)>;
@@ -241,8 +241,9 @@ private:
     template <typename Add, typename Keep>
     void process_canonical_shapes(Add&&, Keep&&, const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Shape64 &);
     using EF = sux::bits::EliasFano<sux::util::AllocType::MALLOC>;
-    // see save; a9987c3 stored the other marker and the minimisers of the levels not scrambled
-    static constexpr uint64_t format_marker = ~uint64_t{0} - 2, format_marker_sorted_levels = ~uint64_t{0} - 1;
+    // see save. version 1 (a9987c3): only the last level is scrambled, 2 (ca53a29): also the levels, 3: also the filter
+    static constexpr uint64_t format_version = 3;
+    static constexpr uint64_t format_marker(const uint64_t version) { return ~uint64_t{0} - version; }
     ScrambledSet build_level(size_t, const std::vector<KeyValue>&, const Scramble);
     void last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
     using Counts = std::vector<gtl::flat_hash_map<uint64_t, uint16_t>>;

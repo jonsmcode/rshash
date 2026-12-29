@@ -170,7 +170,7 @@ int RSHash::save(const std::filesystem::path &filepath) {
         archive(core_map, canonical_bitvectors, bitvectors);
     archive(position_bits);
     // older indexes end here or have the unique runs next, whose number is never the marker
-    archive(format_marker, scrambled_levels, scrambled, filter_last_level, last_minimisers, has_runs);
+    archive(format_marker(format_version), scrambled_levels, scrambled, filter_last_level, last_minimisers, has_runs);
     if(has_runs)
         archive(no_unique_ends, unique_runs);
 
@@ -263,11 +263,14 @@ int RSHash::load(const std::filesystem::path &filepath) {
     bool has_filter = false;
     if(has_runs) {
         archive(no_unique_ends);
-        if(no_unique_ends == format_marker || no_unique_ends == format_marker_sorted_levels) {
+        const uint64_t version = ~uint64_t{0} - no_unique_ends;
+        if(version >= 1 && version <= format_version) {
             has_filter = true;
-            if(no_unique_ends == format_marker)
+            if(version >= 2)
                 archive(scrambled_levels);
             archive(scrambled, filter_last_level, last_minimisers, has_runs);
+            if(version >= 3)
+                last_minimisers.f = level_scramble(level);
             no_unique_ends = 0;
             if(has_runs)
                 archive(no_unique_ends);
