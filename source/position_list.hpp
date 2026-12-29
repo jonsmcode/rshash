@@ -49,10 +49,12 @@ struct Unpack8 {
 // one by one is what the reference hash table (test/hashtable.cpp) and the Rust version do, too. with
 // RSHASH_VECTOR_LISTS eight entries are unpacked at once: faster, but the times of long lists (cod) are then not
 // comparable with theirs
-[[gnu::noinline]] static void iterate_entries(const bits::compact_vector &values, uint64_t begin, const uint64_t end)
+// shifted: shift is added to every entry (positions of shapes: of their kernels)
+template<bool shifted = false>
+[[gnu::noinline]] static void iterate_entries(const bits::compact_vector &values, uint64_t begin, const uint64_t end, const uint64_t shift = 0)
 {
 #if defined(CORE_MAP_AVX512) && defined(RSHASH_VECTOR_LISTS)
-    if(end - begin >= 16 && values.width() <= 57) {
+    if(!shifted && end - begin >= 16 && values.width() <= 57) {
         // all constants in registers: the members of unpack would be loaded again after every do_not_optimize
         const Unpack8 unpack(values, begin);
         const __m512i bytes = unpack.bytes, shifts = unpack.shifts, mask = unpack.mask;
@@ -79,7 +81,10 @@ struct Unpack8 {
     auto next = [&]() {
         uint64_t word;
         __builtin_memcpy(&word, data + (bit >> 3), sizeof(word));
-        do_not_optimize((word >> (bit & 7)) & mask);
+        if constexpr (shifted)
+            do_not_optimize(((word >> (bit & 7)) & mask) + shift);
+        else
+            do_not_optimize((word >> (bit & 7)) & mask);
         bit += width;
     };
     // still one by one, but unrolled: 0.40 instead of 0.60 ns per entry (Zen 4)

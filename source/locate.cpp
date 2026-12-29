@@ -214,14 +214,10 @@ inline void RSHash::locate_probes(Probe *const probes, size_t no_probes, uint64_
         count_hits();
         if(first && no_probes > 0)
             first->set(false, offsetsi[probes[0].j].access(probes[0].begin), shapes.overlap - probes[0].dist);
-        for(const Probe *p = probes; p < end(); p++) {
-            if(hits[p->window] > max_hits)
-                continue;
-            const auto read = offsetsi[p->j].get_reader();
-            const uint64_t shift = shapes.overlap - p->dist;
-            // the positions (of the kernel) are iterated over, but not reported
-            for(size_t o = p->begin; o < p->end; o++) do_not_optimize(read(o) + shift); // positions.push_back(...)
-        }
+        // the positions (of the kernel) are iterated over, but not reported
+        for(const Probe *p = probes; p < end(); p++)
+            if(hits[p->window] <= max_hits)
+                iterate_entries<true>(offsetsi[p->j], p->begin, p->end, shapes.overlap - p->dist); // positions.push_back(...)
     }
 }
 
