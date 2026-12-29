@@ -47,6 +47,8 @@ struct cmd_arguments {
     uint64_t core_limit{3000};
     bool core_bitvectors{false};
     bool core_hash_index{false};
+    bool sorted_keys{false};
+    bool no_filter{false};
     std::vector<uint64_t> shape{std::numeric_limits<uint64_t>::max()};
     std::vector<uint64_t> ht_shape{};
 };
@@ -78,6 +80,8 @@ void initialise_argument_parser(sharg::parser &parser, cmd_arguments &args)
     parser.add_option(args.core_limit, sharg::config{.long_id = "core-limit", .description = "build with shapes: the cores (the part all shapes share) with frequent minimisers on all levels are stored with lists of their positions (without --loc: of their distinct flanks) if the list has at most this many entries, the shapes of the other cores in hash tables, or with --core-bitvectors in bitvectors (larger, but no list has to be scanned). 0: all shapes in hash tables"});
     parser.add_flag(args.core_bitvectors, sharg::config{.long_id = "core-bitvectors", .description = "build with --loc and shapes: the shapes of the cores without lists (see --core-limit) in bitvectors instead of hash tables (smaller, slower; as in dadafb0)"});
     parser.add_flag(args.core_hash_index, sharg::config{.long_id = "core-hash-index", .description = "build with --loc and shapes: find the lists of the cores with a hash table instead of a bitvector (as in dadafb0)"});
+    parser.add_flag(args.sorted_keys, sharg::config{.long_id = "sorted-keys", .description = "build: store the keys of the bitvectors on the last level as they are, not scrambled (slower for repeats, for comparisons)"});
+    parser.add_flag(args.no_filter, sharg::config{.long_id = "no-filter", .description = "locate: also look up the last level for minimisers that are not on it (slower, for comparisons)"});
     parser.add_option(args.shape, sharg::config{.long_id = "shape", .description = "shape value. multiple values can be given."});
     parser.add_option(args.ht_shape, sharg::config{.long_id = "ht-shape", .description = "build: shape value for the hash tables of the last level instead of the shapes (k-mers) of the levels, multiple values can be given. a window whose kernel is frequent on all levels is looked up with these shapes, each centred in the window: a length between the kernel length and the window length (k for k-mers) that differs from the window length by an even number. symmetric shapes have one hash table, the others two. not with --ht or -t"});
 }
@@ -194,6 +198,7 @@ int main(int argc, char** argv)
         index.set_core_limit(args.core_limit);
         index.set_core_bitvectors(args.core_bitvectors);
         index.set_core_bitvector_index(!args.core_hash_index);
+        index.set_scramble_keys(!args.sorted_keys);
         index.build(text);
         index.save(args.d);
         if(args.shift)
@@ -269,6 +274,8 @@ int main(int argc, char** argv)
             return -1;
         }
 
+        if(args.no_filter)
+            index.disable_last_level_filter();
         if(args.max_hits > 0)
             index.set_max_hits(args.max_hits);
 

@@ -1,3 +1,4 @@
+#include <functional>
 #include <numeric>
 #include <seqan3/alphabet/nucleotide/dna4.hpp>
 #include <seqan3/alphabet/container/bitpacked_sequence.hpp>
@@ -11,6 +12,7 @@
 #include "shape.hpp"
 #include "flat_map.hpp"
 #include "core_map.hpp"
+#include "scramble.hpp"
 #include "bitvector_map.hpp"
 
 using namespace seqan3::literals;
@@ -134,6 +136,15 @@ private:
     // canonical_maps/hashmaps; bitvector_tables is then false), and the index of core_map a bitvector (true) or a hash table
     bool core_bitvectors = false;
     bool core_bitvector_index = true;
+    // the keys of the bitvectors on the last level (core_map, canonical_bitvectors, bitvectors, ri) are scrambled, see
+    // Scramble. false: older index, or built with set_scramble_keys(false)
+    bool scrambled = true;
+    // the scramble of the keys of last level structures: the cores, the values of the last level shape i (the k-mers)
+    Scramble core_scramble() const { return scrambled ? Scramble(2 * k) : Scramble(); }
+    Scramble shape_scramble(const size_t i) const {
+        return scrambled ? Scramble(2 * (ll_shapes.empty() ? window_size : ll_shapes[i].weight)) : Scramble();
+    }
+    void initialise_scramble();
     bool core_lists = false;
     bool bitvector_tables = false;
     CoreMap core_map;
@@ -143,7 +154,7 @@ private:
     uint32_t position_bits = 0;
     // last level without hash tables: two rank structures per shape (forward, reverse),
     // the select bitvectors and offsets are only built for locate
-    std::vector<sux::bits::EliasFano<sux::util::AllocType::MALLOC>> ri;
+    std::vector<ScrambledSet> ri;
     std::vector<bit_vector> si;
     std::vector<sux::bits::SimpleSelect<sux::util::AllocType::MALLOC>> si_select;
     std::vector<bits::compact_vector> offsetsi;
@@ -188,9 +199,12 @@ private:
     // with another minimiser is not in the text, its lookup in the tables is skipped
     sux::bits::EliasFano<sux::util::AllocType::MALLOC> last_minimisers{std::vector<uint64_t>{}, 1};
     bool filter_last_level = false;
+    // calls add(kernel) for a part of the kernels of the last level
+    using KernelParts = std::function<void(size_t part, const std::function<void(uint64_t)> &add)>;
+    void build_last_level_filter(const size_t no_parts, const KernelParts &);
     void initialise_last_level_filter();
     template<int l>
-    void find_last_minimisers();
+    void find_last_minimisers(const size_t no_parts, const KernelParts &);
     using StreamingLookupFn = bool (RSHash::*)(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
     using LookupFn = uint64_t (RSHash::*)(const std::vector<mask128_t> &);
     StreamingLookupFn streaming_lookup_fn = nullptr;
@@ -224,12 +238,13 @@ private:
     template <typename Add, typename Keep>
     void process_canonical_shapes(Add&&, Keep&&, const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Shape64 &);
     using EF = sux::bits::EliasFano<sux::util::AllocType::MALLOC>;
-    EF build_level(size_t, const std::vector<KeyValue>&);
+    static constexpr uint64_t format_marker = ~uint64_t{0} - 1;
+    ScrambledSet build_level(size_t, const std::vector<KeyValue>&, const Scramble);
     void last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
     using Counts = std::vector<gtl::flat_hash_map<uint64_t, uint16_t>>;
     bool stored_placement(uint64_t, int, bool, const Counts &, uint64_t &, mask128_t &);
     std::vector<uint64_t> build_core_map(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Counts &, const EntryEncoder &, bool lookup_only = false);
-    std::vector<KeyValue> core_shapes(const std::vector<uint64_t> &, int, bool, bool, const Counts &);
+    std::vector<KeyValue> core_shapes(const std::vector<uint64_t> &, int, bool, bool, const Counts &, const Scramble = {});
     template<int level>
     inline uint64_t find_minimiser(const uint64_t, const uint64_t, size_t &, size_t &);
     template<int level>
@@ -255,6 +270,20 @@ private:
     inline bool lookup_buffer128(uint64_t*, uint64_t *, const size_t, const uint64_t, const uint64_t, uint64_t*, uint64_t*, uint64_t &, const size_t, const size_t, bool &, uint64_t &, uint64_t &, uint64_t &, uint64_t &);
     template<int no_shapes, bool use_ht, bool locate>
     inline bool lookup_last_level(const uint64_t, const uint64_t, const uint64_t, const uint64_t, const uint64_t active = ~uint64_t{0});
+    // a window of the query (lo, hi word) and its reverse complement
+    struct QueryWindow { uint64_t value, value_hi, value_rev, value_rev_hi; };
+    // a lookup of the last level: a value in canonical structure j or in structure j. a structure stores the starts of the
+    // shape windows, the (aligned) window starts dist bases earlier. its positions [begin, end) count times times
+    struct Probe {
+        bool canonical;
+        uint32_t j, window;
+        uint64_t key, dist, times;
+        uint64_t rank, begin, end;
+    };
+    template<int no_shapes>
+    inline size_t last_level_probes(const QueryWindow &, const uint64_t, const uint32_t, Probe *);
+    template<int no_shapes, bool use_ht>
+    inline void locate_probes(Probe *, size_t, uint64_t *, FirstHit * = nullptr);
     template<int no_shapes, bool use_ht>
     inline bool locate_last_level(const uint64_t, const uint64_t, const uint64_t, const uint64_t, std::vector<uint64_t>&, uint64_t&, const uint64_t active = ~uint64_t{0}, FirstHit * = nullptr);
     template<int no_shapes>
@@ -268,8 +297,6 @@ private:
     bool streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
     template<int no_shapes, bool use_ht, bool locate, bool first_hit = false>
     bool streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
-    // a window of the query (lo, hi word) and its reverse complement
-    struct QueryWindow { uint64_t value, value_hi, value_rev, value_rev_hi; };
     // the state of one level of the streaming locate: the rolling minimiser, the last minimisers that are stored
     // (with their offsets and text windows) and not stored on this level
     struct LocateLevel {
@@ -434,6 +461,10 @@ public:
     void set_core_limit(uint64_t limit) { core_limit = limit; }
     // see core_bitvectors (before build)
     void set_core_bitvectors(bool use_bitvectors) { core_bitvectors = use_bitvectors; }
+    // see scrambled (before build)
+    void set_scramble_keys(bool scramble) { scrambled = scramble; }
+    // query option (after load): also look up the last level for minimisers that are not on it
+    void disable_last_level_filter() { filter_last_level = false; }
     void set_core_bitvector_index(bool use_bitvector) { core_bitvector_index = use_bitvector; }
     // queries: also look up the last level (hash table shapes at the text windows with a frequent kernel) for every
     // window that is not found on the levels, e.g. a window whose kernel has a mismatch. a window is then found if a

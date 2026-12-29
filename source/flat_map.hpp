@@ -95,6 +95,37 @@ struct FlatMap {
 #endif
     }
 
+    // the values of the key are values[begin, end)
+    bool find(Key key, uint64_t &begin, uint64_t &end) const {
+        const auto it = index.find(key);
+        if (it == index.end())
+            return false;
+        begin = it->second.offset;
+        end = begin + it->second.size;
+        return true;
+    }
+    void prefetch_value(const uint64_t i) const {
+#ifdef FLATMAP_STD_VECTOR
+        __builtin_prefetch(values.data() + i);
+#else
+        values.prefetch(i);
+#endif
+    }
+    Value value(const uint64_t i) const {
+#ifdef FLATMAP_STD_VECTOR
+        return values[i];
+#else
+        return values.access(i);
+#endif
+    }
+    void iterate(const uint64_t begin, const uint64_t end) const {
+#ifdef FLATMAP_STD_VECTOR
+        for (uint64_t i = begin; i < end; i++) do_not_optimize(values[i]);
+#else
+        iterate_entries(values, begin, end);
+#endif
+    }
+
     void prefetch(Key key) const {
         index.prefetch(key);
     }

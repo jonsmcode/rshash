@@ -169,12 +169,24 @@ int RSHash::save(const std::filesystem::path &filepath) {
     if(core_lists)
         archive(core_map, canonical_bitvectors, bitvectors);
     archive(position_bits);
-    // only stored if there are any (see unique_runs)
+    // older indexes end here or have the unique runs next, whose number is never the marker
+    archive(format_marker, scrambled, filter_last_level, last_minimisers, has_runs);
     if(has_runs)
         archive(no_unique_ends, unique_runs);
 
     out.close();
     return 0;
+}
+
+void RSHash::initialise_scramble() {
+    core_map.list_cores.f = core_scramble();
+    for(size_t j = 0; j < canonical_bitvectors.size(); j++)
+        canonical_bitvectors[j].f = shape_scramble(j);
+    for(size_t j = 0; j < bitvectors.size(); j++)
+        bitvectors[j].f = shape_scramble(number_symmetric + j / 2);
+    // without hash tables: a forward and a reverse structure per shape, or the k-mers
+    for(size_t j = 0; j < ri.size(); j++)
+        ri[j].f = shape_scramble(j / 2);
 }
 
 int RSHash::load(const std::filesystem::path &filepath) {
@@ -243,9 +255,22 @@ int RSHash::load(const std::filesystem::path &filepath) {
     position_bits = 0;
     if(in.peek() != std::ifstream::traits_type::eof())
         archive(position_bits);
+    scrambled = false;
     has_runs = in.peek() != std::ifstream::traits_type::eof();
-    if(has_runs)
-        archive(no_unique_ends, unique_runs);
+    bool has_filter = false;
+    if(has_runs) {
+        archive(no_unique_ends);
+        if(no_unique_ends == format_marker) {
+            has_filter = true;
+            archive(scrambled, filter_last_level, last_minimisers, has_runs);
+            no_unique_ends = 0;
+            if(has_runs)
+                archive(no_unique_ends);
+        }
+        if(has_runs)
+            archive(unique_runs);
+    }
+    initialise_scramble();
     in.close();
 
     this->s1_select = sux::bits::SimpleSelect(reinterpret_cast<uint64_t*>(s1.data()), s1.size(), 3);
@@ -260,7 +285,9 @@ int RSHash::load(const std::filesystem::path &filepath) {
     if(loc) {
         initialise_locatefn();
         initialise_shift();
-        initialise_last_level_filter();
+        // not stored by older indexes
+        if(!has_filter)
+            initialise_last_level_filter();
     }
     
     std::cout << "loaded index...\n";

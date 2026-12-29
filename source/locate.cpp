@@ -1,3 +1,5 @@
+#include <mutex>
+#include <functional>
 #include <array>
 #include <atomic>
 #include <thread>
@@ -92,6 +94,138 @@ uint64_t RSHash::locate(const std::vector<mask128_t> &kmers, std::vector<uint64_
 }
 
 
+// the lookups of a window (number w) in the canonical structures (k-mers, symmetric shapes) and the forward and reverse
+// structures of the other shapes (see number_symmetric), returns their number. without hash tables the only canonical
+// structure is the one of the k-mers, ri[0]
+template<int no_shapes>
+inline size_t RSHash::last_level_probes(const QueryWindow &window, const uint64_t active, const uint32_t w, Probe *probes)
+{
+    const auto [kmer, kmer_hi, kmer_rc, kmer_rc_hi] = window;
+    size_t no_probes = 0;
+
+    // the last level shapes (none: k-mers) and their placements within the query
+    const int no_ll_shapes = ll_shapes.size();
+    if(no_ll_shapes > 0) {
+        const uint64_t ll_active = last_level_active(active);
+        int i = 0;
+        // symmetric shapes: the reverse value is the reverse complement of the forward value (the reverse placement
+        // covers the same bases), so only the canonical value of the forward placement is looked up. its structure
+        // has the positions of both, i.e. the hits of the forward and of the reverse placement, except for a
+        // palindromic value (both placements hit the same positions), which counts twice as with a forward and a
+        // reverse structure
+        for(; i < number_symmetric; ++i) {
+            const Shape64 &shape = ll_shapes[i];
+            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
+            const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
+            if((ll_active >> (2*i)) & 1)
+                probes[no_probes++] = {true, static_cast<uint32_t>(i), w, std::min(shape_fwd, shape_rev), shape.w_dist_right, uint64_t{1} + (shape_fwd == shape_rev), 0, 0, 0};
+        }
+        for(; i < no_ll_shapes; ++i) {
+            const Shape64 &shape = ll_shapes[i];
+            // the shape values are only extracted when the last level is reached
+            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
+            const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
+            const uint32_t j = 2 * (i - number_symmetric);
+            // only the placements within the query (bit 2i forward, 2i+1 reverse of active)
+            if((ll_active >> (2*i)) & 1)
+                probes[no_probes++] = {false, j, w, shape_fwd, shape.w_dist_right, 1, 0, 0, 0};
+            if((ll_active >> (2*i + 1)) & 1)
+                probes[no_probes++] = {false, j + 1, w, shape_rev, shape.w_rev_dist_right, 1, 0, 0, 0};
+        }
+    }
+    else
+        probes[no_probes++] = {true, 0, w, std::min<uint64_t>(kmer, kmer_rc), 0, 1, 0, 0, 0};
+
+    return no_probes;
+}
+
+
+// adds the number of hits of every window to hits: all occurrences of all structures are counted (windows found by several
+// shapes are counted several times). from a key to its entries is a chain of cache misses. every step is taken for all
+// lookups before the next one, so that the chains overlap. the entries (sequence, position, orientation) are iterated over,
+// but not decoded and reported (iterate_entries), those of a window with too many hits (set_max_hits) are not read
+template<int no_shapes, bool use_ht>
+inline void RSHash::locate_probes(Probe *const probes, size_t no_probes, uint64_t *const hits, FirstHit *const first)
+{
+    // keeps the lookups that find accepts
+    auto keep = [&](auto &&find) {
+        size_t no_found = 0;
+        for(size_t i = 0; i < no_probes; i++)
+            if(find(probes[i]))
+                probes[no_found++] = probes[i];
+        no_probes = no_found;
+    };
+    const auto end = [&]() { return probes + no_probes; };
+    auto count_hits = [&]() {
+        for(const Probe *p = probes; p < end(); p++)
+            hits[p->window] += p->times * (p->end - p->begin);
+    };
+    const bool several = no_probes > 1;
+
+    if constexpr (use_ht && no_shapes > 0) {
+        if(bitvector_tables) {
+            auto map = [&](const Probe &p) -> BitvectorMap& { return (p.canonical ? canonical_bitvectors : bitvectors)[p.j]; };
+            if(several) {
+                for(const Probe *p = probes; p < end(); p++) map(*p).prefetch(p->key);
+                for(const Probe *p = probes; p < end(); p++) map(*p).prefetch_bucket(p->key);
+            }
+            keep([&](Probe &p) { return map(p).find(p.key, p.rank); });
+            for(Probe *p = probes; p < end(); p++) {
+                map(*p).range(p->rank, p->begin, p->end);
+                map(*p).values.prefetch(p->begin);
+            }
+            count_hits();
+            if(first && no_probes > 0)
+                first->set(true, map(probes[0]).values.access(probes[0].begin), (int64_t) shapes.overlap - (int64_t) probes[0].dist);
+            for(const Probe *p = probes; p < end(); p++)
+                if(hits[p->window] <= max_hits)
+                    iterate_entries(map(*p).values, p->begin, p->end); // positions.push_back(...)
+            return;
+        }
+    }
+    if constexpr (use_ht) {
+        auto map = [&](const Probe &p) -> const FlatMap& { return (p.canonical ? canonical_maps : hashmaps)[p.j]; };
+        if(several)
+            for(const Probe *p = probes; p < end(); p++) map(*p).prefetch(p->key);
+        keep([&](Probe &p) {
+            if(!map(p).find(p.key, p.begin, p.end))
+                return false;
+            map(p).prefetch_value(p.begin);
+            return true;
+        });
+        count_hits();
+        if(first && no_probes > 0)
+            first->set(true, map(probes[0]).value(probes[0].begin), (int64_t) shapes.overlap - (int64_t) probes[0].dist);
+        for(const Probe *p = probes; p < end(); p++)
+            if(hits[p->window] <= max_hits)
+                map(*p).iterate(p->begin, p->end); // positions.push_back(...)
+    }
+    else {
+        if(several) {
+            for(const Probe *p = probes; p < end(); p++) ri[p->j].prefetch(p->key);
+            for(const Probe *p = probes; p < end(); p++) ri[p->j].prefetch_bucket(p->key);
+        }
+        keep([&](Probe &p) { return ri[p.j].contains(p.key, p.rank); });
+        for(Probe *p = probes; p < end(); p++) {
+            p->begin = si_select[p->j].select(p->rank);
+            p->end = next_one(si[p->j].data(), p->begin + 1);
+            offsetsi[p->j].prefetch(p->begin);
+        }
+        count_hits();
+        if(first && no_probes > 0)
+            first->set(false, offsetsi[probes[0].j].access(probes[0].begin), shapes.overlap - probes[0].dist);
+        for(const Probe *p = probes; p < end(); p++) {
+            if(hits[p->window] > max_hits)
+                continue;
+            const auto read = offsetsi[p->j].get_reader();
+            const uint64_t shift = shapes.overlap - p->dist;
+            // the positions (of the kernel) are iterated over, but not reported
+            for(size_t o = p->begin; o < p->end; o++) do_not_optimize(read(o) + shift); // positions.push_back(...)
+        }
+    }
+}
+
+
 template<int no_shapes, bool use_ht>
 inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_hi, const uint64_t kmer_rc, const uint64_t kmer_rc_hi,
     std::vector<uint64_t> &positions, uint64_t &no_positions, const uint64_t active, FirstHit *const first)
@@ -111,137 +245,19 @@ inline bool RSHash::locate_last_level(const uint64_t kmer, const uint64_t kmer_h
         }
     }
 
-    // the canonical structures (k-mers, symmetric shapes) and the forward and reverse structures of the other shapes
-    // (see number_symmetric); all occurrences of all structures are counted (windows found by several shapes are
-    // counted several times)
-    bool found = false;
-
-    // the lookups of a window: the value in canonical structure j or in structure j. the positions are counted times
-    // times. a structure stores the starts of the shape windows, the (aligned) window starts dist bases earlier.
-    // without hash tables the only canonical structure is the one of the k-mers, ri[0]
-    struct Probe { bool canonical; uint32_t j; uint64_t key, dist, times; };
     std::array<Probe, 2 * std::max(no_shapes, 1)> few_probes;
     std::vector<Probe> many_probes;   // more hash table shapes than shapes (--ht-shape)
     Probe *probes = few_probes.data();
-    size_t no_probes = 0;
-
-    // the last level shapes (none: k-mers) and their placements within the query
-    const int no_ll_shapes = ll_shapes.size();
-    if(no_ll_shapes > 0) {
-        const uint64_t ll_active = last_level_active(active);
-        if(2 * static_cast<size_t>(no_ll_shapes) > few_probes.size()) [[unlikely]] {
-            many_probes.resize(2 * no_ll_shapes);
-            probes = many_probes.data();
-        }
-        int i = 0;
-        // symmetric shapes: the reverse value is the reverse complement of the forward value (the reverse placement
-        // covers the same bases), so only the canonical value of the forward placement is looked up. its structure
-        // has the positions of both, i.e. the hits of the forward and of the reverse placement, except for a
-        // palindromic value (both placements hit the same positions), which counts twice as with a forward and a
-        // reverse structure
-        for(; i < number_symmetric; ++i) {
-            const Shape64 &shape = ll_shapes[i];
-            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
-            const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
-            if((ll_active >> (2*i)) & 1)
-                probes[no_probes++] = {true, static_cast<uint32_t>(i), std::min(shape_fwd, shape_rev), shape.w_dist_right, uint64_t{1} + (shape_fwd == shape_rev)};
-        }
-        for(; i < no_ll_shapes; ++i) {
-            const Shape64 &shape = ll_shapes[i];
-            // the shape values are only extracted when the last level is reached
-            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
-            const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
-            const uint32_t j = 2 * (i - number_symmetric);
-            // only the placements within the query (bit 2i forward, 2i+1 reverse of active)
-            if((ll_active >> (2*i)) & 1)
-                probes[no_probes++] = {false, j, shape_fwd, shape.w_dist_right, 1};
-            if((ll_active >> (2*i + 1)) & 1)
-                probes[no_probes++] = {false, j + 1, shape_rev, shape.w_rev_dist_right, 1};
-        }
+    if(2 * ll_shapes.size() > few_probes.size()) [[unlikely]] {
+        many_probes.resize(2 * ll_shapes.size());
+        probes = many_probes.data();
     }
-    else
-        probes[no_probes++] = {true, 0, std::min<uint64_t>(kmer, kmer_rc), 0, 1};
+    const size_t no_probes = last_level_probes<no_shapes>({kmer, kmer_hi, kmer_rc, kmer_rc_hi}, active, 0, probes);
+    uint64_t hits = 0;
+    locate_probes<no_shapes, use_ht>(probes, no_probes, &hits, first);
+    no_positions += hits;
 
-    // the entries (sequence, position, orientation) of the values [begin, end) are iterated over, but not decoded and
-    // reported
-    // (iterate_entries)
-
-    // several structures: from a key to its entries is a chain of cache misses. every step is taken for all keys before
-    // the next one, so that the chains overlap
-    if constexpr (use_ht && no_shapes > 0) {
-        if(bitvector_tables) {
-            auto map = [&](const Probe &probe) -> BitvectorMap& { return (probe.canonical ? canonical_bitvectors : bitvectors)[probe.j]; };
-            if(no_probes > 1) {
-                for(size_t i = 0; i < no_probes; i++) map(probes[i]).prefetch(probes[i].key);
-                for(size_t i = 0; i < no_probes; i++) map(probes[i]).prefetch_bucket(probes[i].key);
-            }
-            size_t no_found = 0;
-            std::array<std::pair<uint64_t, uint64_t>, 2 * no_shapes> lists;   // no custom shapes with bitvectors
-            for(size_t i = 0; i < no_probes; i++) {
-                uint64_t begin, end;
-                if(map(probes[i]).find(probes[i].key, begin, end)) {
-                    map(probes[i]).values.prefetch(begin);
-                    if(first)
-                        first->set(true, map(probes[i]).values.access(begin), (int64_t) shapes.overlap - (int64_t) probes[i].dist);
-                    lists[no_found] = {begin, end};
-                    probes[no_found++] = probes[i];
-                }
-            }
-            // the lists of a window with too many hits are not read (set_max_hits)
-            uint64_t hits = 0;
-            for(size_t i = 0; i < no_found; i++)
-                hits += probes[i].times * (lists[i].second - lists[i].first);
-            no_positions += hits;
-            if(hits > max_hits) [[unlikely]]
-                return true;
-            for(size_t i = 0; i < no_found; i++) {
-                const auto [begin, end] = lists[i];
-                iterate_entries(map(probes[i]).values, begin, end); // positions.push_back(...)
-            }
-            return no_found > 0;
-        }
-    }
-    if constexpr (use_ht) {
-        auto map = [&](const Probe &probe) -> const FlatMap& { return (probe.canonical ? canonical_maps : hashmaps)[probe.j]; };
-        if(no_probes > 1)
-            for(size_t i = 0; i < no_probes; i++) map(probes[i]).prefetch(probes[i].key);
-        for(size_t i = 0; i < no_probes; i++) {
-            const auto values = map(probes[i]).find(probes[i].key);
-            if(values.empty())
-                continue;
-            if(first)
-                first->set(true, *values.begin(), (int64_t) shapes.overlap - (int64_t) probes[i].dist);
-            if(probes[i].times * values.size() <= max_hits)
-                values.iterate(); // positions.push_back(...)
-            no_positions += probes[i].times * values.size();
-            found = true;
-        }
-    }
-    else {
-        if(no_probes > 1) {
-            for(size_t i = 0; i < no_probes; i++) ri[probes[i].j].prefetch(probes[i].key);
-            for(size_t i = 0; i < no_probes; i++) ri[probes[i].j].prefetch_bucket(probes[i].key);
-        }
-        for(size_t i = 0; i < no_probes; i++) {
-            const Probe &probe = probes[i];
-            uint64_t rank;
-            if(!ri[probe.j].contains(probe.key, rank))
-                continue;
-            const size_t p = si_select[probe.j].select(rank);
-            const size_t q = next_one(si[probe.j].data(), p + 1);
-            const auto read = offsetsi[probe.j].get_reader();
-            const uint64_t shift = shapes.overlap - probe.dist;
-            if(first)
-                first->set(false, read(p), shift);
-            // the positions (of the kernel) are iterated over, but not reported
-            if(probe.times * (q - p) <= max_hits)
-                for(size_t o = p; o < q; o++) do_not_optimize(read(o) + shift); // positions.push_back(...)
-            no_positions += probe.times * (q - p);
-            found = true;
-        }
-    }
-
-    return found;
+    return hits > 0;
 }
 
 
@@ -595,12 +611,72 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
 
     FirstHit first_hit;
     uint64_t window_hits = 0;   // of the window last searched
+    // the windows that reach the last level wait here: they are looked up together, every step for all of them before the
+    // next one (see locate_probes)
+    struct Pending { QueryWindow window; uint64_t active; };
+    constexpr size_t batch_size = mode == LocateMode::all ? 32 : 1, max_probes = 2 * std::max(no_shapes, 1);
+    std::array<Pending, batch_size> pending;
+    std::array<Probe, batch_size * max_probes> pending_probes;
+    size_t no_pending = 0;
+    const bool batched = mode == LocateMode::all && !ll_always && (store_last_level || core_lists) && 2 * ll_shapes.size() <= max_probes;
+    auto search_pending = [&]() {
+        uint64_t hits[batch_size] = {};
+        size_t no_probes = 0;
+        auto add_probes = [&](const size_t i) {
+            no_probes += last_level_probes<no_shapes>(pending[i].window, pending[i].active, i, pending_probes.data() + no_probes);
+        };
+        bool lists = false;
+        if constexpr (use_ht && no_shapes > 0) {
+            lists = core_lists;
+            if(lists) {
+                std::array<uint64_t, batch_size> cores;
+                std::array<CoreMap::Found, batch_size> found;
+                auto window = [&](const size_t i) { return mask128_t{pending[i].window.value, pending[i].window.value_hi}; };
+                auto window_rc = [&](const size_t i) { return mask128_t{pending[i].window.value_rev, pending[i].window.value_rev_hi}; };
+                for(size_t i = 0; i < no_pending; i++) {
+                    cores[i] = core_map.core_of(window(i), window_rc(i));
+                    core_map.prefetch(cores[i]);
+                }
+                for(size_t i = 0; i < no_pending; i++) core_map.prefetch_bucket(cores[i]);
+                for(size_t i = 0; i < no_pending; i++) found[i] = core_map.look_up(cores[i]);
+                for(size_t i = 0; i < no_pending; i++)
+                    if(core_map.query<false>(window(i), window_rc(i), pending[i].active, hits[i], max_hits, nullptr, &found[i]) == CoreMap::Result::in_tables && store_last_level)
+                        add_probes(i);
+            }
+        }
+        if(!lists)
+            for(size_t i = 0; i < no_pending; i++) add_probes(i);
+        locate_probes<no_shapes, use_ht>(pending_probes.data(), no_probes, hits);
+        for(size_t i = 0; i < no_pending; i++) {
+            found_kmers += hits[i] > 0;
+            if(hits[i] > max_hits) [[unlikely]]
+                skipped_windows++;
+            else
+                no_positions += hits[i];
+        }
+        no_pending = 0;
+    };
+
     // given: the minimiser of level 1 and its bucket were worked out ahead
     auto search = [&]<bool given>(const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const uint64_t bucket) {
         const uint64_t found_before = found_kmers, positions_before = no_positions;
         FirstHit *const first = mode == LocateMode::shift ? &first_hit : nullptr;
         first_hit.found = false;
         const bool on_level = locate_on_levels<1, max_level, no_shapes, given>(levels, kernel, kernel_rev, window, active, bucket, positions, no_positions, found_kmers, first);
+        if constexpr (mode == LocateMode::all) {
+            if(batched) {
+                if(!on_level && levels[max_level - 1].on_last_level) {
+                    pending[no_pending++] = {window, active};
+                    if(no_pending == pending.size())
+                        search_pending();
+                }
+                else if(no_positions - positions_before > max_hits) [[unlikely]] {
+                    no_positions = positions_before;
+                    skipped_windows++;
+                }
+                return;
+            }
+        }
         // with ll_always the last level for the other windows as well: its text windows are not on the levels, so their
         // positions are added, but a window counts once
         if((ll_always || (!on_level && levels[max_level - 1].on_last_level)) &&
@@ -822,6 +898,9 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
         }
     }
 
+    if(no_pending > 0)
+        search_pending();
+
     return found_kmers > found_kmers_before;
 }
 
@@ -861,28 +940,41 @@ void RSHash::initialise_shift()
 
 
 template<int l>
-void RSHash::find_last_minimisers()
+void RSHash::find_last_minimisers(const size_t no_parts, const KernelParts &kernels)
 {
+    auto sort_unique = [](std::vector<uint64_t> &v) {
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+    };
     std::vector<uint64_t> minimisers;
-    auto sort_unique = [&]() {
-        std::sort(minimisers.begin(), minimisers.end());
-        minimisers.erase(std::unique(minimisers.begin(), minimisers.end()), minimisers.end());
+    std::mutex mutex;
+    std::atomic<size_t> next{0};
+    auto work = [&]() {
+        std::vector<uint64_t> found;
+        size_t limit = size_t{1} << 20;
+        const std::function<void(uint64_t)> add = [&](const uint64_t kernel) {
+            size_t left, right;
+            found.push_back(find_minimiser<l>(kernel, crc(kernel, k), left, right));
+            // kernels in repeats share few minimisers
+            if(found.size() >= limit) {
+                sort_unique(found);
+                limit = std::max(limit, 2 * found.size());
+            }
+        };
+        for(size_t part; (part = next.fetch_add(1)) < no_parts;)
+            kernels(part, add);
+        sort_unique(found);
+        const std::lock_guard lock(mutex);
+        minimisers.insert(minimisers.end(), found.begin(), found.end());
+        sort_unique(minimisers);
     };
-    size_t limit = size_t{1} << 22;
-    auto add = [&](const uint64_t kernel) {
-        size_t left, right;
-        minimisers.push_back(find_minimiser<l>(kernel, crc(kernel, k), left, right));
-        // kernels in repeats share few minimisers
-        if(minimisers.size() >= limit) {
-            sort_unique();
-            limit = std::max(limit, 2 * minimisers.size());
-        }
-    };
-    if(number_shapes == 0)
-        canonical_maps[0].for_each_key(add);
-    else
-        core_map.for_each_core(add);
-    sort_unique();
+    {
+        std::vector<std::jthread> workers;
+        const size_t no_threads = parallel_last_level ? std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 16) : 1;
+        for(size_t t = 1; t < std::min(no_threads, no_parts); t++)
+            workers.emplace_back(work);
+        work();
+    }
 
     const uint64_t m = l == 1 ? m1 : l == 2 ? m2 : m3;
     // an empty set gets a universe of size 1, it would be stored as a bitmap of the universe
@@ -890,18 +982,32 @@ void RSHash::find_last_minimisers()
 }
 
 
+// the minimisers of the last of the levels of all kernels of the last level: the last level is only asked for them
+void RSHash::build_last_level_filter(const size_t no_parts, const KernelParts &kernels)
+{
+    filter_last_level = true;
+    if(level == 1)
+        find_last_minimisers<1>(no_parts, kernels);
+    else if(level == 2)
+        find_last_minimisers<2>(no_parts, kernels);
+    else
+        find_last_minimisers<3>(no_parts, kernels);
+}
+
+
+// for older indexes, which do not store the filter
 void RSHash::initialise_last_level_filter()
 {
     // all kernels of the last level have to be known: the k-mers of the hash table or the cores
     filter_last_level = use_ht && !custom_ll_shapes && (number_shapes == 0 ? !canonical_maps.empty() : core_lists);
     if(!filter_last_level)
         return;
-    if(level == 1)
-        find_last_minimisers<1>();
-    else if(level == 2)
-        find_last_minimisers<2>();
-    else
-        find_last_minimisers<3>();
+    build_last_level_filter(1, [&](size_t, const std::function<void(uint64_t)> &add) {
+        if(number_shapes == 0)
+            canonical_maps[0].for_each_key(add);
+        else
+            core_map.for_each_core(add);
+    });
 }
 
 

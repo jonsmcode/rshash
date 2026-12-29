@@ -8,6 +8,7 @@
 #include <sux/bits/SimpleSelect.hpp>
 #include "EliasFano.hpp"
 #include "position_list.hpp"
+#include "scramble.hpp"
 #include "compact_vector.hpp"
 
 // needs shape.hpp, which has no include guard (included by rshash.hpp)
@@ -67,7 +68,7 @@ struct CoreMap {
     // cores whose shapes are in the tables (table_cores)
     gtl::flat_hash_map<uint64_t, Entry> index;
     bool bitvector_index = false;
-    mutable sux::bits::EliasFano<sux::util::AllocType::MALLOC> list_cores{std::vector<uint64_t>{}, 1};
+    mutable ScrambledSet list_cores{std::vector<uint64_t>{}, 1};
     std::vector<uint64_t> list_starts;
     mutable sux::bits::SimpleSelect<sux::util::AllocType::MALLOC> list_starts_select;
     gtl::flat_hash_set<uint64_t> table_cores;
@@ -79,8 +80,8 @@ struct CoreMap {
     CoreMap(CoreMap&&) = default;
     CoreMap& operator=(CoreMap&&) = default;
 
-    // the bitvector index from the cores with lists (sorted) and the starts of their lists (and the end of the last)
-    void build_bitvector_index(std::vector<uint64_t> cores, const std::vector<uint64_t> &starts)
+    // the bitvector index from the cores with lists (scrambled with f, sorted) and the starts of their lists (and the end of the last)
+    void build_bitvector_index(std::vector<uint64_t> cores, const std::vector<uint64_t> &starts, const Scramble f)
     {
         bitvector_index = true;
         list_starts.assign(starts.back() / 64 + 1, 0);
@@ -88,7 +89,7 @@ struct CoreMap {
             list_starts[start / 64] |= uint64_t{1} << (start % 64);
         initialise_select();
         const uint64_t universe = cores.empty() ? 1 : cores.back() + 1;
-        list_cores = sux::bits::EliasFano<sux::util::AllocType::MALLOC>(std::move(cores), universe);
+        list_cores = ScrambledSet(cores, universe, f);
     }
 
     size_t no_cores() const
@@ -111,7 +112,7 @@ struct CoreMap {
             return;
         }
         for(uint64_t i = 0, lists = no_cores() - table_cores.size(); i < lists; i++)
-            f(list_cores.select(i));
+            f(list_cores.key(i));
         for(const uint64_t core : table_cores)
             f(core);
     }
@@ -142,6 +143,41 @@ struct CoreMap {
         end = offset + it->second.size;
         return Result::found;
     }
+
+    // the list of a core that was looked up before its query, see prefetch
+    struct Found { Result result; uint64_t offset, end; };
+
+    // the core of a window
+    uint64_t core_of(const mask128_t &window, const mask128_t &window_rc) const
+    {
+        return std::min(pext128(window, core_mask), pext128(window_rc, core_mask));
+    }
+    // two hints that look_up(core) is asked soon, the second one once the first has had time to load
+    void prefetch(const uint64_t core) const
+    {
+        if(bitvector_index)
+            list_cores.prefetch(core);
+        else
+            index.prefetch(core);
+    }
+    void prefetch_bucket(const uint64_t core) const
+    {
+        if(bitvector_index)
+            list_cores.prefetch_bucket(core);
+    }
+    // finds the list of a core and prefetches its begin
+    Found look_up(const uint64_t core) const
+    {
+        Found list{Result::absent, 0, 0};
+        list.result = find(core, list.offset, list.end);
+        if(list.result == Result::found) {
+            left.prefetch(list.offset);
+            right.prefetch(list.offset);
+            positions.prefetch(list.offset);
+        }
+        return list;
+    }
+
     // left: left flank and above it one bit per test of tests[0], right: right flank and the bits of tests[1]. the bit
     // is set if the shape is stored at this position (it lies within one sequence and is below the threshold)
     // positions: the entries (position_entry.hpp) of the cores, forward: the core is canonical in the text
@@ -198,15 +234,22 @@ struct CoreMap {
     // (position, shape) is added to no_positions; with first, the search stops at the first one
     template<bool first>
     Result query(const mask128_t &window, const mask128_t &window_rc, const uint64_t active, uint64_t &no_positions,
-        const uint64_t max_hits = ~uint64_t{0}, uint64_t *const first_entry = nullptr) const
+        const uint64_t max_hits = ~uint64_t{0}, uint64_t *const first_entry = nullptr, const Found *const list = nullptr) const
     {
         const uint64_t core = pext128(window, core_mask), core_rc = pext128(window_rc, core_mask);
         uint64_t offset, end;
-        if(const Result result = find(std::min(core, core_rc), offset, end); result != Result::found)
-            return result;
-
-        left.prefetch(offset);
-        right.prefetch(offset);
+        if(list) {
+            if(list->result != Result::found)
+                return list->result;
+            offset = list->offset;
+            end = list->end;
+        }
+        else {
+            if(const Result result = find(std::min(core, core_rc), offset, end); result != Result::found)
+                return result;
+            left.prefetch(offset);
+            right.prefetch(offset);
+        }
 
         const int o = core > core_rc;
         const mask128_t &canonical = o ? window_rc : window;

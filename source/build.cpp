@@ -434,17 +434,17 @@ void RSHash::process_canonical_kmers(Add&& add, Keep&& keep,
 
 
 // keys have to be sorted
-static inline sux::bits::EliasFano<sux::util::AllocType::MALLOC> build_ef(const std::vector<uint64_t> &keys)
+static inline ScrambledSet build_ef(const std::vector<uint64_t> &keys, const Scramble f = {})
 {
     // shape values can use all 64 bits, so the universe is bounded by the largest key
     // todo: a key of UINT64_MAX (e.g. poly-T for weight 32) cannot be represented
     const uint64_t universe = keys.empty() ? 1 : std::max(keys.back(), keys.back() + 1);
-    return sux::bits::EliasFano(keys, universe);
+    return ScrambledSet(keys, universe, f);
 }
 
 
-// fills the select bitvector and offsets of structure idx from pairs sorted by sort_unique and returns its rank structure
-RSHash::EF RSHash::build_level(const size_t idx, const std::vector<KeyValue>& pairs)
+// fills the select bitvector and offsets of structure idx from pairs with keys scrambled by f and sorted by sort_unique and returns its rank structure
+ScrambledSet RSHash::build_level(const size_t idx, const std::vector<KeyValue>& pairs, const Scramble f)
 {
     std::vector<uint64_t> keys;
     std::vector<uint64_t> occurrences; // k-mers in repeats can occur more than 2^16 times
@@ -463,7 +463,7 @@ RSHash::EF RSHash::build_level(const size_t idx, const std::vector<KeyValue>& pa
     ::mark_occurences(pairs.size(), occurrences, si[idx], si_select[idx]);
     builder.build(offsetsi[idx]);
 
-    return build_ef(keys);
+    return build_ef(keys, f);
 }
 
 
@@ -515,6 +515,10 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
         for(auto &&core : skmer | rshash::views::kmer_view({.window_size = k}))
             cores.push_back({std::min<uint64_t>(core.value, core.value_rev), pos++});
     }
+    // in the order of the bitvector
+    const Scramble scramble = core_bitvector_index ? core_scramble() : Scramble();
+    for(auto &core : cores)
+        core.key = scramble(core.key);
     sort_unique(cores);
 
     // the flanks and the bits of the tests of every position, and its entry
@@ -524,7 +528,7 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
         for(size_t j = begin; j < end; j++) {
             const uint64_t pos = cores[j].value;
             mask128_t window = access(pos - shapes.overlap);
-            const int orientation = pext128(window, core_map.core_mask) != cores[j].key;
+            const int orientation = pext128(window, core_map.core_mask) != scramble.undo(cores[j].key);
             if(orientation)
                 window = crc128(window, window_size);
 
@@ -555,9 +559,9 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
     // calls f(core, begin, end, number of stored positions, in the tables) for every core with stored positions
     auto for_each_core = [&](auto &&f) {
         for(size_t begin = 0, end = 0; begin < cores.size(); begin = end) {
-            const uint64_t core = cores[begin].key;
+            const uint64_t core = scramble.undo(cores[begin].key);
             size_t stored = 0;
-            for(end = begin; end < cores.size() && cores[end].key == core; end++)
+            for(end = begin; end < cores.size() && cores[end].key == cores[begin].key; end++)
                 stored += is_stored(end);
             if(stored > 0)
                 f(core, begin, end, stored, stored > core_limit || core == crc(core, k));
@@ -573,9 +577,9 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
         std::vector<uint64_t> table_positions;
         size_t no_cores = 0, no_table_cores = 0, no_list_positions = 0;
         for(size_t begin = 0, end = 0; begin < cores.size(); begin = end) {
-            const uint64_t core = cores[begin].key;
+            const uint64_t core = scramble.undo(cores[begin].key);
             list.clear();
-            for(end = begin; end < cores.size() && cores[end].key == core; end++)
+            for(end = begin; end < cores.size() && cores[end].key == cores[begin].key; end++)
                 if(is_stored(end))
                     list.emplace_back(flanks[end].left, flanks[end].right);
             if(list.empty())
@@ -605,7 +609,7 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
             }
             no_list_positions += list.size();
             if(core_bitvector_index) {
-                list_cores.push_back(core);
+                list_cores.push_back(scramble(core));
                 list_starts.push_back(start);
             }
             else
@@ -619,7 +623,7 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
         }
         if(core_bitvector_index) {
             list_starts.push_back(merged.size());
-            core_map.build_bitvector_index(std::move(list_cores), list_starts);
+            core_map.build_bitvector_index(std::move(list_cores), list_starts, scramble);
         }
         left.build(core_map.left);
         right.build(core_map.right);
@@ -654,7 +658,7 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
         else if(in_tables)
             core_map.table_cores.insert(core);
         else {
-            list_cores.push_back(core);
+            list_cores.push_back(scramble(core));
             list_starts.push_back(offset);
         }
         for(size_t j = begin; j < end; j++) {
@@ -672,7 +676,7 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
     });
     if(core_bitvector_index) {
         list_starts.push_back(offset);
-        core_map.build_bitvector_index(std::move(list_cores), list_starts);
+        core_map.build_bitvector_index(std::move(list_cores), list_starts, scramble);
     }
     left.build(core_map.left);
     right.build(core_map.right);
@@ -687,7 +691,7 @@ std::vector<uint64_t> RSHash::build_core_map(const std::vector<seqan3::bitpacked
 // the sorted (value, position) pairs of a hash table of shape i for the cores at the given positions: the forward or
 // reverse values, or the canonical values of a symmetric shape (see process_freq_kmers and process_canonical_shapes)
 std::vector<KeyValue> RSHash::core_shapes(const std::vector<uint64_t> &core_positions, const int i, const bool reverse,
-    const bool canonical, const Counts &counts)
+    const bool canonical, const Counts &counts, const Scramble f)
 {
     const Shape64 &shape = ll_shapes[i];
     std::vector<KeyValue> pairs;
@@ -704,6 +708,8 @@ std::vector<KeyValue> RSHash::core_shapes(const std::vector<uint64_t> &core_posi
             if(stored_placement(pos, i, rev, counts, start, bases))
                 pairs.push_back({std::min(pext128(bases, shape.mask), pext128(crc128(bases, shape.length), shape.mask)), start});
     }
+    for(auto &p : pairs)
+        p.key = f(p.key);
     sort_unique(pairs);
 
     return pairs;
@@ -815,9 +821,10 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
     };
 
     // with locate: the (key, position) pairs of structure j are collected and sorted instead of hashed one by one
-    auto collect_sorted = [&](const size_t j) {
+    // (bitvectors: with scrambled keys)
+    auto collect_sorted = [&](const size_t j, const Scramble f = {}) {
         std::vector<KeyValue> pairs;
-        process_structure(j, [&](uint64_t key, uint64_t pos) { pairs.push_back({key, pos}); });
+        process_structure(j, [&](uint64_t key, uint64_t pos) { pairs.push_back({f(key), pos}); });
         sort_unique(pairs);
         return pairs;
     };
@@ -846,11 +853,11 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
             std::cout << "last level entries: " << encoder.width << " bits\n";
 
             // the entries of structure j. canonical values: the orientation is whether the value is the one in the text
-            auto encode = [&](const size_t j) {
-                return [&, i = structures[j].first, kind = structures[j].second](const KeyValue &p) {
+            auto encode = [&](const size_t j, const Scramble f = {}) {
+                return [&, f, i = structures[j].first, kind = structures[j].second](const KeyValue &p) {
                     bool forward = kind == Kind::forward;
                     if(kind == Kind::canonical)
-                        forward = pext128(access(p.value), no_ll_shapes > 0 ? ll_shapes[i].mask : compute_mask128(2 * window_size)) == p.key;
+                        forward = pext128(access(p.value), no_ll_shapes > 0 ? ll_shapes[i].mask : compute_mask128(2 * window_size)) == f.undo(p.key);
                     return encoder(p.value, forward);
                 };
             };
@@ -878,9 +885,10 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
                     if(!bitvector_tables)
                         return;
                     const auto [i, kind] = structures[j];
+                    const Scramble f = shape_scramble(i);
                     (j < no_canonical ? canonical_bitvectors[j] : bitvectors[j - no_canonical]) =
-                        BitvectorMap::from_sorted(core_shapes(core_positions, i, kind == Kind::reverse, kind == Kind::canonical, counts),
-                            encoder.width, encode(j));
+                        BitvectorMap::from_sorted(core_shapes(core_positions, i, kind == Kind::reverse, kind == Kind::canonical, counts, f),
+                            encoder.width, encode(j, f), f);
                 });
             }
             else
@@ -923,8 +931,11 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
             si_select.resize(no_structures);
             offsetsi.resize(no_structures);
 
-            std::vector<std::optional<EF>> efs(no_structures);
-            for_each_structure([&](const size_t j) { efs[j] = build_level(j, collect_sorted(j)); });
+            std::vector<std::optional<ScrambledSet>> efs(no_structures);
+            for_each_structure([&](const size_t j) { 
+                const Scramble f = shape_scramble(structures[j].first);
+                efs[j] = build_level(j, collect_sorted(j, f), f);
+            });
             for(auto &ef : efs)
                 ri.push_back(std::move(*ef));
         }
@@ -939,8 +950,11 @@ void RSHash::last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna
                         break;
                     std::vector<uint64_t> keys(s->begin(), s->end());
                     s->clear();
+                    const Scramble f = shape_scramble(i);
+                    for(auto &key : keys)
+                        key = f(key);
                     std::ranges::sort(keys);
-                    ri.push_back(build_ef(keys));
+                    ri.push_back(build_ef(keys, f));
                 }
             }
         }
@@ -1067,6 +1081,19 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
 
     std::cout << (store_last_level ? "build last level...\n" : "no last level, dropped...\n") << freq_kmers << " frequent kmers\n";
     last_level(input, freq_skmers);
+
+    if(loc) {
+        // the minimisers of all kernels of the last level (with -t also of those without a stored k-mer/shape)
+        constexpr size_t part_size = 1 << 12;
+        build_last_level_filter(freq_skmers.size() / part_size + 1, [&](const size_t part, const std::function<void(uint64_t)> &add) {
+            for(size_t i = part * part_size; i < std::min((part + 1) * part_size, freq_skmers.size()); i++) {
+                const auto &skmer = freq_skmers[i];
+                for(auto &&kernel : input[skmer.seq_id] | std::views::drop(skmer.start) | std::views::take(skmer.end - skmer.start)
+                                    | rshash::views::kmer_view({.window_size = k}))
+                    add(kernel.value);
+            }
+        });
+    }
 
     print_info();
 }

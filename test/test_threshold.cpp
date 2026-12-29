@@ -395,6 +395,8 @@ int main(int argc, char **argv)
                 index.set_core_limit(core_limit);
                 index.set_core_bitvectors(core_variant != 0);
                 index.set_core_bitvector_index(core_variant != 1);
+                // every third configuration with the keys of the bitvectors as they are
+                index.set_scramble_keys(total_runs % 3 != 0);
                 try {
                     index.build(text);
                     index.save(index_file);
@@ -421,6 +423,8 @@ int main(int argc, char **argv)
                 if (total_runs % 2 == 0) index.set_prefetch_min_bits(0);
                 index.load(index_file);
             }
+            // and some without the filter of the last level
+            if (total_runs % 5 == 0) index.disable_last_level_filter();
             std::cout.rdbuf(cout_buf);
 
             Failure fail;

@@ -8,6 +8,7 @@
 #include "EliasFano.hpp"
 #include "compact_vector.hpp"
 #include "flat_map.hpp"
+#include "scramble.hpp"
 
 
 // keys with lists of values like FlatMap, but with an Elias-Fano bitvector of the keys and a select bitvector of the
@@ -22,6 +23,8 @@ struct BitvectorMap {
     std::vector<uint64_t> s;
     sux::bits::SimpleSelect<sux::util::AllocType::MALLOC> s_select;
     bits::compact_vector values;
+    // the keys are stored scrambled (not stored, see RSHash::initialise_scramble)
+    Scramble f;
 
     // s_select points into s
     BitvectorMap() = default;
@@ -30,10 +33,11 @@ struct BitvectorMap {
     BitvectorMap(BitvectorMap&&) = default;
     BitvectorMap& operator=(BitvectorMap&&) = default;
 
-    // from pairs sorted by sort_unique, encode(pair) returns the entry (position_entry.hpp) of the pair with width bits
+    // from pairs with scrambled keys (f) sorted by sort_unique, encode(pair) returns the entry (position_entry.hpp) of the pair with width bits
     template <typename Encode>
-    static BitvectorMap from_sorted(std::vector<KeyValue> pairs, const unsigned width, Encode &&encode) {
+    static BitvectorMap from_sorted(std::vector<KeyValue> pairs, const unsigned width, Encode &&encode, const Scramble f = {}) {
         BitvectorMap result;
+        result.f = f;
         for (size_t i = 0; i < pairs.size(); i++)
             result.no_keys += (i == 0 || pairs[i].key != pairs[i-1].key);
 
@@ -64,22 +68,24 @@ struct BitvectorMap {
         return result;
     }
 
-    // the values of the key are values[begin, end)
-    bool find(const uint64_t key, uint64_t &begin, uint64_t &end) {
-        uint64_t rank = no_keys - 1;
-        if (key == max_key ? !has_max_key : !r.contains(key, rank))
-            return false;
+    // the rank of the key among the keys, then the values of the key with this rank: values[begin, end)
+    bool find(const uint64_t key, uint64_t &rank) {
+        const uint64_t x = f(key);
+        rank = no_keys - 1;
+        return x == max_key ? has_max_key : r.contains(x, rank);
+    }
+    void range(const uint64_t rank, uint64_t &begin, uint64_t &end) {
         begin = s_select.select(rank);
         end = next_one(s.data(), begin + 1);
-        return true;
     }
 
-    // two hints that find(key) is asked soon, the second one once the first has had time to load
-    void prefetch(const uint64_t key) const { r.prefetch(key); }
-    void prefetch_bucket(const uint64_t key) const { r.prefetch_bucket(key); }
+    // two hints that find(key, rank) is asked soon, the second one once the first has had time to load
+    void prefetch(const uint64_t key) const { r.prefetch(f(key)); }
+    void prefetch_bucket(const uint64_t key) const { r.prefetch_bucket(f(key)); }
 
     bool contains(const uint64_t key) {
-        return key == max_key ? has_max_key : r.contains(key);
+        uint64_t rank;
+        return find(key, rank);
     }
 
     size_t size() const { return no_keys; }
