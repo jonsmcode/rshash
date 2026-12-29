@@ -170,7 +170,7 @@ int RSHash::save(const std::filesystem::path &filepath) {
         archive(core_map, canonical_bitvectors, bitvectors);
     archive(position_bits);
     // older indexes end here or have the unique runs next, whose number is never the marker
-    archive(format_marker, scrambled, filter_last_level, last_minimisers, has_runs);
+    archive(format_marker, scrambled_levels, scrambled, filter_last_level, last_minimisers, has_runs);
     if(has_runs)
         archive(no_unique_ends, unique_runs);
 
@@ -179,6 +179,9 @@ int RSHash::save(const std::filesystem::path &filepath) {
 }
 
 void RSHash::initialise_scramble() {
+    r1.f = level_scramble(1);
+    r2.f = level_scramble(2);
+    r3.f = level_scramble(3);
     core_map.list_cores.f = core_scramble();
     for(size_t j = 0; j < canonical_bitvectors.size(); j++)
         canonical_bitvectors[j].f = shape_scramble(j);
@@ -255,13 +258,15 @@ int RSHash::load(const std::filesystem::path &filepath) {
     position_bits = 0;
     if(in.peek() != std::ifstream::traits_type::eof())
         archive(position_bits);
-    scrambled = false;
+    scrambled = scrambled_levels = false;
     has_runs = in.peek() != std::ifstream::traits_type::eof();
     bool has_filter = false;
     if(has_runs) {
         archive(no_unique_ends);
-        if(no_unique_ends == format_marker) {
+        if(no_unique_ends == format_marker || no_unique_ends == format_marker_sorted_levels) {
             has_filter = true;
+            if(no_unique_ends == format_marker)
+                archive(scrambled_levels);
             archive(scrambled, filter_last_level, last_minimisers, has_runs);
             no_unique_ends = 0;
             if(has_runs)

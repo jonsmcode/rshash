@@ -56,3 +56,12 @@ target_link_libraries(datasets_random PRIVATE seqan3::seqan3)
 add_executable (shapereads shapereads.cpp)
 target_compile_options(shapereads PRIVATE -O3 -march=native -Wno-interference-size)
 target_link_libraries(shapereads PRIVATE seqan3::seqan3 sharg::sharg gtl)
+
+# key sets of the indexes (minimisers, k-mers, cores, shapes) and artificial ones in Elias-Fano bitvectors and hash tables
+add_executable (key_sets key_sets.cpp
+    ${CMAKE_SOURCE_DIR}/source/build.cpp ${CMAKE_SOURCE_DIR}/source/lookup.cpp
+    ${CMAKE_SOURCE_DIR}/source/locate.cpp ${CMAKE_SOURCE_DIR}/source/io.cpp)
+target_include_directories(key_sets PRIVATE ${CMAKE_SOURCE_DIR}/sux ${CMAKE_SOURCE_DIR}/source)
+target_compile_definitions(key_sets PRIVATE PARSEARCH)
+target_compile_options(key_sets PRIVATE -O3 -march=native -Wno-interference-size)
+target_link_libraries(key_sets PRIVATE seqan3::seqan3 sharg::sharg gtl)

@@ -126,6 +126,8 @@ inline uint64_t RSHash::get_minimizers(const std::vector<seqan3::bitpacked_seque
     }();
 
     std::cout << "computing minimizers and positions...\n";
+    // in the order of the bitvector
+    const Scramble scramble = level_scramble(level);
     std::vector<MinimizerT> minimizers;
     if constexpr (level == 1) {
         uint64_t length = 32;
@@ -133,7 +135,7 @@ inline uint64_t RSHash::get_minimizers(const std::vector<seqan3::bitpacked_seque
             // (the view emits a minimiser for sequences without a k-mer)
             if(sequence.size() >= k)
                 for(auto && minimizer : sequence | view)
-                    minimizers.emplace_back(MinimizerT{minimizer.minimiser_value, length + minimizer.range_position});
+                    minimizers.emplace_back(MinimizerT{scramble(minimizer.minimiser_value), length + minimizer.range_position});
             length += sequence.size();
         }
     }
@@ -142,7 +144,7 @@ inline uint64_t RSHash::get_minimizers(const std::vector<seqan3::bitpacked_seque
             auto skmer = sequences[skmerinfo.seq_id] | std::views::drop(skmerinfo.start) | std::views::take(skmerinfo.end - skmerinfo.start);
             size_t sequence_position = endpoints.select(skmerinfo.seq_id+1);    
             for (auto && minimizer : skmer | view)
-                minimizers.emplace_back(MinimizerT{minimizer.minimiser_value, sequence_position + skmerinfo.start + minimizer.range_position});
+                minimizers.emplace_back(MinimizerT{scramble(minimizer.minimiser_value), sequence_position + skmerinfo.start + minimizer.range_position});
         }
     }
 
@@ -1008,7 +1010,7 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
     const uint64_t M1 = 1ULL << (m1+m1);
     // no minimiser on this level (e.g. a threshold <= the minimiser occurrences): an empty structure as for an unused
     // level, the upper bits of an empty Elias-Fano would take M1 bits
-    r1 = sux::bits::EliasFano(minimizers1, minimizers1.empty() ? 1 : M1);
+    r1 = ScrambledSet(minimizers1, minimizers1.empty() ? 1 : M1, level_scramble(1));
     minimizers1.clear();
 
     std::cout << "mark skmers1...\n";
@@ -1032,7 +1034,7 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
 
         std::cout << "build R_2...\n";
         const uint64_t M2 = 1ULL << (m2+m2);
-        r2 = sux::bits::EliasFano(minimizers2, minimizers2.empty() ? 1 : M2);
+        r2 = ScrambledSet(minimizers2, minimizers2.empty() ? 1 : M2, level_scramble(2));
         minimizers2.clear();
 
         std::cout << "mark skmers2...\n";
@@ -1059,7 +1061,7 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
 
         std::cout << "build R_3...\n";
         const uint64_t M3 = 1ULL << (m3+m3);
-        r3 = sux::bits::EliasFano(minimizers3, minimizers3.empty() ? 1 : M3);
+        r3 = ScrambledSet(minimizers3, minimizers3.empty() ? 1 : M3, level_scramble(3));
         minimizers3.clear();
 
         std::cout << "mark skmers3...\n";

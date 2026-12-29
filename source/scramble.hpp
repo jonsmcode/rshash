@@ -8,7 +8,8 @@
 // a bijection of the values of a given number of bits. the keys (k-mers, shape values, cores) of repeats share their high
 // bits, so in an Elias-Fano bitvector they crowd into few long buckets of the large universe, which have to be bisected.
 // the scrambled keys are spread evenly: the buckets are short, and the size stays the same (it only depends on the number
-// of keys and the universe). not for 64 bits, where a key could become 2^64 - 1, which EliasFano cannot store
+// of keys and the universe). minimisers are the smallest of the hash values in a window, so they crowd at the low end of the
+// universe. not for 64 bits, where a key could become 2^64 - 1, which EliasFano cannot store
 struct Scramble {
     unsigned shift = 0;   // 0: the identity
     uint64_t mask = 0;
@@ -61,6 +62,10 @@ struct ScrambledSet : sux::bits::EliasFano<sux::util::AllocType::MALLOC> {
     void prefetch_bucket(const uint64_t key) const { Base::prefetch_bucket(f(key)); }
     bool contains(const uint64_t key, uint64_t &rank) { return Base::contains(f(key), rank); }
     bool contains(const uint64_t key) { return Base::contains(f(key)); }
+    // the two halves of contains and the hint in between, see EliasFano
+    uint64_t bucket(const uint64_t key) { return Base::bucket(f(key)); }
+    void prefetch_from(const uint64_t key, const uint64_t end) const { Base::prefetch_from(f(key), end); }
+    bool contains_from(const uint64_t key, const uint64_t end, uint64_t &rank) { return Base::contains_from(f(key), end, rank); }
     // the key with the given rank (in the order of the scrambled keys)
     uint64_t key(const uint64_t rank) { return f.undo(Base::select(rank)); }
 };

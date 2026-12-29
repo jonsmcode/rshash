@@ -101,7 +101,7 @@ private:
     bool parallel_last_level = true;
     mixer_64 m_hasher1, m_hasher2, m_hasher3;
     uint64_t no_text_kmers;
-    sux::bits::EliasFano<sux::util::AllocType::MALLOC> r1, r2, r3;
+    ScrambledSet r1, r2, r3;
     bit_vector s1, s2, s3;
     sux::bits::SimpleSelect<sux::util::AllocType::MALLOC> s1_select, s2_select, s3_select;
     bits::compact_vector offsets1, offsets2, offsets3;
@@ -139,6 +139,9 @@ private:
     // the keys of the bitvectors on the last level (core_map, canonical_bitvectors, bitvectors, ri) are scrambled, see
     // Scramble. false: older index, or built with set_scramble_keys(false)
     bool scrambled = true;
+    // the same for the minimisers of the levels (r1, r2, r3)
+    bool scrambled_levels = true;
+    Scramble level_scramble(const int l) const { return scrambled_levels ? Scramble(2 * (l == 1 ? m1 : l == 2 ? m2 : m3)) : Scramble(); }
     // the scramble of the keys of last level structures: the cores, the values of the last level shape i (the k-mers)
     Scramble core_scramble() const { return scrambled ? Scramble(2 * k) : Scramble(); }
     Scramble shape_scramble(const size_t i) const {
@@ -238,7 +241,8 @@ private:
     template <typename Add, typename Keep>
     void process_canonical_shapes(Add&&, Keep&&, const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &, const Shape64 &);
     using EF = sux::bits::EliasFano<sux::util::AllocType::MALLOC>;
-    static constexpr uint64_t format_marker = ~uint64_t{0} - 1;
+    // see save; a9987c3 stored the other marker and the minimisers of the levels not scrambled
+    static constexpr uint64_t format_marker = ~uint64_t{0} - 2, format_marker_sorted_levels = ~uint64_t{0} - 1;
     ScrambledSet build_level(size_t, const std::vector<KeyValue>&, const Scramble);
     void last_level(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>&, const std::vector<SkmerInfo> &);
     using Counts = std::vector<gtl::flat_hash_map<uint64_t, uint16_t>>;
@@ -450,6 +454,36 @@ public:
         return borders.no_windows(L);
     }
     bool has_locate() { return loc; }
+    // calls f(name, bits of the universe, keys) for the key sets of the Elias-Fano bitvectors: the minimisers of the levels
+    // and the keys of the last level, not scrambled and in no order (for test/key_sets.cpp)
+    template<typename F>
+    void for_each_key_set(F &&f) {
+        auto collect = [](const uint64_t n, auto &&key) {
+            std::vector<uint64_t> keys(n);
+            for(uint64_t i = 0; i < n; i++)
+                keys[i] = key(i);
+            return keys;
+        };
+        ScrambledSet *levels[] = {&r1, &r2, &r3};
+        const int ms[] = {m1, m2, m3};
+        for(int i = 0; i < level; i++)
+            f("minimisers" + std::to_string(i + 1), 2 * ms[i], collect(levels[i]->rank(levels[i]->size()), [&](const uint64_t j) { return levels[i]->key(j); }));
+        if(core_lists) {
+            std::vector<uint64_t> cores;
+            core_map.for_each_core([&](const uint64_t core) { cores.push_back(core); });
+            f("cores", 2 * k, std::move(cores));
+        }
+        for(auto *maps : {&canonical_bitvectors, &bitvectors})
+            for(size_t j = 0; j < maps->size(); j++) {
+                BitvectorMap &map = (*maps)[j];
+                const size_t i = maps == &bitvectors ? number_symmetric + j / 2 : j;
+                f("frequent_core_shape" + std::to_string(i) + (maps == &canonical_bitvectors ? "" : j % 2 ? "rev" : "fwd"), 2 * ll_shapes[i].weight,
+                    collect(map.no_keys - map.has_max_key, [&](const uint64_t r) { return map.f.undo(map.r.select(r)); }));
+            }
+        for(size_t j = 0; j < ri.size(); j++)
+            f(ll_shapes.empty() ? std::string("kmers") : "shape" + std::to_string(j / 2) + (j % 2 ? "rev" : "fwd"), 2 * (ll_shapes.empty() ? window_size : ll_shapes[j / 2].weight),
+                collect(ri[j].rank(ri[j].size()), [&](const uint64_t r) { return ri[j].key(r); }));
+    }
     // an index with a k-mer/shape frequency threshold only supports locate: the lookup extends hits in the text and
     // would also report the k-mers/shapes that are not stored
     bool has_lookup() { return threshold == 0; }
@@ -462,7 +496,7 @@ public:
     // see core_bitvectors (before build)
     void set_core_bitvectors(bool use_bitvectors) { core_bitvectors = use_bitvectors; }
     // see scrambled (before build)
-    void set_scramble_keys(bool scramble) { scrambled = scramble; }
+    void set_scramble_keys(bool scramble) { scrambled = scrambled_levels = scramble; }
     // query option (after load): also look up the last level for minimisers that are not on it
     void disable_last_level_filter() { filter_last_level = false; }
     void set_core_bitvector_index(bool use_bitvector) { core_bitvector_index = use_bitvector; }
