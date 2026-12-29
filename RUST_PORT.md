@@ -104,6 +104,33 @@ The tables above and below are from before this change. The bacterial collection
 | 200 *E. coli* | four shapes | many | 1294 | 1033 | 1073 |
 | 200 *E. coli* | four shapes | few | 161 | 121 | 128 |
 
+## Scrambled bitvectors, batches and the stored filter (a9987c3 to c3e6598)
+
+Not from the Rust version.
+
+- **Scrambled keys** (`source/scramble.hpp`): all Elias-Fano bitvectors of keys (minimisers of the levels, last level, filter) store
+  a bijection of the keys. The keys of repeats share their high bits and minimisers are the smallest hash values of their windows, so
+  sorted keys crowd into long buckets. Same size, exact. Not for `endpoints` and the unique runs, which need the order.
+  `build --sorted-keys` turns it off (for comparisons).
+- **Batches**: the last level is looked up for 32 windows at a time, prefetching in stages.
+- **The filter** of the minimisers on the last level is built and stored with the index, for every kind of last level.
+  `build --no-filter` turns it off (for comparisons).
+- **Position lists** of a last level without hash tables use the unrolled loop as well (c3e6598). This fixed a regression of a9987c3
+  (cod, 31-mers, many hits: 6117 to 3913 ns; 5410 before a9987c3).
+- Index format version 3; older indexes are still read.
+
+ns per window with many hits, final version (hash tables / bitvectors / bitvectors with sorted keys), and memory (hash tables / bitvectors):
+
+| dataset | 31-mers | GB | four shapes, core lists | GB |
+|---|---:|---:|---:|---:|
+| human | 218 / 250 / 290 | 7.19 / 4.96 | 736 / 814 / 923 | 26.3 / 18.5 |
+| cod | 3339 / 3912 / 3937 | 1.19 / 0.92 | 7102 / 7191 / 7250 | 3.52 / 2.87 |
+| 200 *E. coli* | 436 / 502 / 504 | 3.27 / 2.88 | 949 / 999 / 1014 | 10.3 / 10.3 |
+| transcripts | 71 / 74 / 84 | 0.67 / 0.62 | 327 / 342 / 354 | 1.51 / 1.44 |
+| kestrel | 85 / 86 / 96 | 1.36 / 1.29 | 321 / 324 / 334 | 2.17 / 2.13 |
+
+Recommended: 31-mers in hash tables (default); four shapes with `--core-limit 3000 --core-hash-index --core-bitvectors`.
+
 ## Measurements
 
 Median of 3 runs, one thread, AMD EPYC 9454, `g++ 12.2`, up to 100,000 reads (cod with many hits: 6,000), ns per window.
