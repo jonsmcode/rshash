@@ -9,7 +9,7 @@ template<int max_level, int no_shapes, bool use_ht, bool locate>
 void RSHash::initialise_streaming_lookup()
 {
     // on a large first level the minimisers of a query are worked out ahead and prefetched (like the streaming locate)
-    if(r1.bitCount() > prefetch_min_bits) {
+    if(r1.bitCount() > 2 * prefetch_min_bits) {
         streaming_lookup_fn = &RSHash::streaming_lookup_levels<max_level, no_shapes, use_ht, locate, true, false>;
         first_hit_lookup_fn = &RSHash::streaming_lookup_levels<max_level, no_shapes, use_ht, locate, true, true>;
     }

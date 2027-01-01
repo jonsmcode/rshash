@@ -304,12 +304,13 @@ inline uint64_t RSHash::match_window(const uint64_t window_lo, const uint64_t wi
 
 // counts the shape occurrences (k-mers) matching the query among the candidate windows of all minimiser offsets;
 // window_at(i, pos) gives the (lo, hi) words of the window at position pos of offset i,
-// in_sequence(pos, length) whether pos .. pos+length-1 lies within one sequence
+// in_sequence(pos, length) whether pos .. pos+length-1 lies within one sequence.
+// texts: the text of the offsets, if it was read (read_texts): most offsets do not match, they are skipped eight at a time
 template<int level, int no_shapes, typename WindowAt, typename InSequence>
 inline bool RSHash::locate_windows(const uint64_t *offsets, const size_t no_minimiser,
     const QueryWindow &query, const uint64_t active,
     const size_t left_minimiser_pos, const size_t right_minimiser_pos,
-    std::vector<uint64_t> &positions, uint64_t &no_positions, WindowAt &&window_at, InSequence &&in_sequence, FirstHit *const first)
+    std::vector<uint64_t> &positions, uint64_t &no_positions, WindowAt &&window_at, InSequence &&in_sequence, FirstHit *const first, const Texts *const texts)
 {
     size_t span;
     if constexpr (level == 1)
@@ -349,9 +350,8 @@ inline bool RSHash::locate_windows(const uint64_t *offsets, const size_t no_mini
         return std::binary_search(offsets, offsets + no_minimiser, offset); // offsets are sorted
     };
 
-    // todo: SIMD buffer check
     bool found = false;
-    for(size_t i = 0; i < no_minimiser; i++) {
+    auto check_offset = [&](const size_t i) {
         uint64_t window_start = offsets[i];
         if constexpr (no_shapes > 0)
             window_start -= shapes.overlap;
@@ -389,7 +389,44 @@ inline bool RSHash::locate_windows(const uint64_t *offsets, const size_t no_mini
                 found = true;
             }
         }
+    };
+
+#if defined(__AVX512F__) && defined(__AVX512VBMI2__)
+    if(texts && no_minimiser > 1) {
+        // the bases that all shapes compare, forward and reverse complement
+        const mask128_t common = no_shapes > 0 ? common_mask : windowmask, common_rev = no_shapes > 0 ? common_mask_rev : windowmask;
+        const __m512i value = _mm512_set1_epi64(query.value), value_rev = _mm512_set1_epi64(query.value_rev);
+        const __m512i value_hi = _mm512_set1_epi64(query.value_hi), value_rev_hi = _mm512_set1_epi64(query.value_rev_hi);
+        const __m512i mask = _mm512_set1_epi64(common.lo), mask_rev = _mm512_set1_epi64(common_rev.lo);
+        const __m512i mask_hi = _mm512_set1_epi64(common.hi), mask_rev_hi = _mm512_set1_epi64(common_rev.hi);
+        const bool wide = no_shapes > 0 && window_size > 32;
+        __m512i shifts[4];
+        for(size_t c = 0; c < no_candidates; c++)
+            shifts[c] = _mm512_set1_epi64(2 * candidates[c].pos);
+        for(size_t i = 0; i < no_minimiser; i += 8) {
+            const __mmask8 valid = no_minimiser - i >= 8 ? 0xFF : 0xFF >> (8 - (no_minimiser - i));
+            const __m512i w0 = _mm512_loadu_si512(texts->words + i), w1 = _mm512_loadu_si512(texts->words + texts->stride + i);
+            const __m512i w2 = _mm512_loadu_si512(texts->words + 2 * texts->stride + i);
+            unsigned any = 0;
+            for(size_t c = 0; c < no_candidates; c++) {
+                const __m512i lo = _mm512_shrdv_epi64(w0, w1, shifts[c]);
+                // (x ^ value) & mask
+                __m512i fwd = _mm512_ternarylogic_epi64(lo, value, mask, 0x28), rc = _mm512_ternarylogic_epi64(lo, value_rev, mask_rev, 0x28);
+                if(wide) {
+                    const __m512i hi = _mm512_shrdv_epi64(w1, w2, shifts[c]);
+                    fwd = _mm512_or_si512(fwd, _mm512_ternarylogic_epi64(hi, value_hi, mask_hi, 0x28));
+                    rc = _mm512_or_si512(rc, _mm512_ternarylogic_epi64(hi, value_rev_hi, mask_rev_hi, 0x28));
+                }
+                any |= (candidates[c].fwd ? _mm512_testn_epi64_mask(fwd, fwd) : 0) | (candidates[c].rc ? _mm512_testn_epi64_mask(rc, rc) : 0);
+            }
+            for(any &= valid; any; any &= any - 1)
+                check_offset(i + std::countr_zero(any));
+        }
+        return found;
     }
+#endif
+    for(size_t i = 0; i < no_minimiser; i++)
+        check_offset(i);
 
     return found;
 }
@@ -418,10 +455,10 @@ inline bool RSHash::locate_offsets(uint64_t *offsets, const size_t p, const size
 
 // looks up a query window on the levels l..max_level: on the first one that stores its minimiser. false if none does,
 // the minimiser of the deepest level is then levels[max_level - 1].minimiser.
-// ahead: the minimiser of level 1 is given in levels[0] and bucket is its bucket in r1
+// ahead: the minimiser of level 1 is given in levels[0], ahead_range are its offsets in offsets1 (none: it is not stored)
 template<int l, int max_level, int no_shapes, bool ahead>
 inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel, const uint64_t kernel_rev,
-    const QueryWindow &query, const uint64_t active, const uint64_t bucket,
+    const QueryWindow &query, const uint64_t active, const OffsetRange ahead_range,
     std::vector<uint64_t> &positions, uint64_t &no_positions, uint64_t &found_kmers, FirstHit *const first)
 {
     LocateLevel &c = levels[l - 1];
@@ -436,19 +473,21 @@ inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel,
 
     bool on_level = c.minimiser == c.current_pos;
     if(!on_level && c.minimiser != c.current_neg) {
-        uint64_t rank;
-        if constexpr (l == 1 && ahead)
-            on_level = r1.contains_from(c.minimiser, bucket, rank);
-        else
+        uint64_t p, n;
+        if constexpr (l == 1 && ahead) {
+            p = ahead_range.begin;
+            n = ahead_range.size;
+            on_level = n > 0;
+        }
+        else {
+            uint64_t rank;
             on_level = level_r<l>().contains(c.minimiser, rank);
+            if(on_level)
+                minimiser_range<l>(rank, p, n);
+        }
         if(on_level) {
-            // the windows of all offsets are read into the buffer
-            uint64_t p, n;
-            minimiser_range<l>(rank, p, n);
-            if constexpr (no_shapes > 0)
-                fill_buffer128<l>(c.offsets, c.buffer, p, n);
-            else
-                fill_buffer<l>(c.offsets, c.buffer, p, n);
+            // the text of all offsets is read into the buffer
+            read_texts<l>(c.offsets, {c.buffer, c.stride}, p, n);
             c.no_minimiser = n;
             c.current_pos = c.minimiser;
         }
@@ -462,21 +501,18 @@ inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel,
     if(on_level) {
         for(int i = l; i < max_level; i++)
             levels[i].rolling = false;
-        const uint64_t *buffer = c.buffer;
-        const size_t span = this->span<l>();
+        const Texts texts{c.buffer, c.stride};
         found_kmers += locate_windows<l, no_shapes>(c.offsets, c.no_minimiser, query, active,
             c.left_position, c.right_position, positions, no_positions,
             [&](const size_t i, const size_t pos) {
-                if constexpr (no_shapes > 0)
-                    return mask128_t{buffer[2*(i*span + pos)], buffer[2*(i*span + pos) + 1]};
-                else
-                    return mask128_t{buffer[i*span + pos], 0};
+                const mask128_t window = texts.window(i, pos);
+                return mask128_t{window.lo & windowmask.lo, window.hi & windowmask.hi};
             },
-            [&](const uint64_t pos, const uint64_t length) { return within_sequence(pos, length); }, first);
+            [&](const uint64_t pos, const uint64_t length) { return within_sequence(pos, length); }, first, &texts);
         return true;
     }
     if constexpr (l < max_level)
-        return locate_on_levels<l + 1, max_level, no_shapes, ahead>(levels, kernel, kernel_rev, query, active, bucket, positions, no_positions, found_kmers, first);
+        return locate_on_levels<l + 1, max_level, no_shapes, ahead>(levels, kernel, kernel_rev, query, active, ahead_range, positions, no_positions, found_kmers, first);
     else
         return false;
 }
@@ -505,20 +541,18 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
     const uint64_t found_kmers_before = found_kmers;
     LocateLevel levels[max_level];
     // the memory of the levels is reused by the following queries of the thread
-    constexpr uint64_t words = no_shapes > 0 ? 2 : 1;
-    const uint64_t thresholds[] = {m_thres1, m_thres2, m_thres3}, spans[] = {span1, span2, span3};
     size_t no_words = 0;
-    for(int i = 0; i < max_level; i++)
-        no_words += thresholds[i] * (1 + words * spans[i]);
+    for(int i = 0; i < max_level; i++) {
+        levels[i].stride = (std::array{m_thres1, m_thres2, m_thres3}[i] + 7) / 8 * 8;
+        no_words += 4 * levels[i].stride;
+    }
     static thread_local std::vector<uint64_t> memory;
     if(memory.size() < no_words)
         memory.resize(no_words);
-    for(uint64_t *next = memory.data(); int i : {0, 1, 2}) {
-        if(i >= max_level)
-            break;
-        levels[i].offsets = next;
-        levels[i].buffer = next + thresholds[i];
-        next += thresholds[i] * (1 + words * spans[i]);
+    for(uint64_t *next = memory.data(); auto &c : levels) {
+        c.offsets = next;
+        c.buffer = next + c.stride;
+        next += 4 * c.stride;
     }
 
     // the windows of the (padded) query, one base after the other
@@ -592,12 +626,12 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
         no_pending = 0;
     };
 
-    // given: the minimiser of level 1 and its bucket were worked out ahead
-    auto search = [&]<bool given>(const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const uint64_t bucket) {
+    // given: the minimiser of level 1 and its offsets were worked out ahead
+    auto search = [&]<bool given>(const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const OffsetRange range) {
         const uint64_t found_before = found_kmers, positions_before = no_positions;
         FirstHit *const first = mode == LocateMode::shift ? &first_hit : nullptr;
         first_hit.found = false;
-        const bool on_level = locate_on_levels<1, max_level, no_shapes, given>(levels, kernel, kernel_rev, window, active, bucket, positions, no_positions, found_kmers, first);
+        const bool on_level = locate_on_levels<1, max_level, no_shapes, given>(levels, kernel, kernel_rev, window, active, range, positions, no_positions, found_kmers, first);
         if constexpr (mode == LocateMode::all) {
             if(batched) {
                 if(!on_level && levels[max_level - 1].on_last_level) {
@@ -645,7 +679,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
 
     // ahead: the next n windows, the lookups of their first level minimisers are prefetched
     constexpr int64_t block_size = 128;
-    struct Prepared { QueryWindow window; uint64_t kernel, kernel_rev, minimiser, bucket; uint32_t left_position, right_position; };
+    struct Prepared { QueryWindow window; uint64_t kernel, kernel_rev, minimiser, bucket; OffsetRange range; uint32_t left_position, right_position; };
     std::array<Prepared, ahead ? block_size : 1> block;
     uint64_t block_minimiser = 0;
     size_t block_left = 0, block_right = 0;   // the first update finds the minimiser
@@ -660,25 +694,39 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
             p.left_position = block_left;
             p.right_position = block_right;
         }
-        auto is_new = [&](const int64_t i) { return i == 0 || block[i].minimiser != block[i-1].minimiser; };
-        for(int64_t i = 0; i < n; i++)
-            if(is_new(i)) r1.prefetch(block[i].minimiser);
-        for(int64_t i = 0; i < n; i++)
-            if(is_new(i)) r1.prefetch_bucket(block[i].minimiser);
+        // the lookups of the new minimisers, every step for all of them before the next one
+        std::array<uint8_t, block_size> news;
+        int64_t no_new = 0;
         for(int64_t i = 0; i < n; i++) {
-            if(is_new(i)) {
-                block[i].bucket = r1.bucket(block[i].minimiser);
-                r1.prefetch_from(block[i].minimiser, block[i].bucket);
+            if(i == 0 || block[i].minimiser != block[i-1].minimiser) {
+                news[no_new++] = i;
+                r1.prefetch(block[i].minimiser);
             }
-            else
-                block[i].bucket = block[i-1].bucket;
+        }
+        for(int64_t j = 0; j < no_new; j++)
+            r1.prefetch_bucket(block[news[j]].minimiser);
+        for(int64_t j = 0; j < no_new; j++) {
+            Prepared &p = block[news[j]];
+            p.bucket = r1.bucket(p.minimiser);
+            r1.prefetch_from(p.minimiser, p.bucket);
+        }
+        for(int64_t j = 0; j < no_new; j++) {
+            Prepared &p = block[news[j]];
+            uint64_t rank;
+            p.range = {0, 0};
+            if(r1.contains_from(p.minimiser, p.bucket, rank)) {
+                minimiser_range<1>(rank, p.range.begin, p.range.size);
+                offsets1.prefetch(p.range.begin);
+            }
+            for(int64_t i = news[j] + 1; i < (j + 1 < no_new ? news[j + 1] : n); i++)
+                block[i].range = p.range;
         }
     };
     auto search_prepared = [&](const int64_t w, const Prepared &p, const uint64_t active) {
         levels[0].minimiser = p.minimiser;
         levels[0].left_position = p.left_position;
         levels[0].right_position = p.right_position;
-        search.template operator()<true>(w, p.window, p.kernel, p.kernel_rev, active, p.bucket);
+        search.template operator()<true>(w, p.window, p.kernel, p.kernel_rev, active, p.range);
     };
 
     if constexpr (mode == LocateMode::shift) {
@@ -782,7 +830,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
                 levels[0].rolling = true;   // for the next window, if it is not prepared
             }
             else
-                search.template operator()<false>(w, window, kernel, kernel_rev, active, 0);
+                search.template operator()<false>(w, window, kernel, kernel_rev, active, OffsetRange{0, 0});
 
             if(at_anchor)
                 misses = 0;
@@ -818,7 +866,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
             uint64_t kernel, kernel_rev;
             kernel_of<no_shapes>(rolling, kernel, kernel_rev);
             const QueryWindow window = rolling;
-            search.template operator()<false>(w, window, kernel, kernel_rev, active, 0);
+            search.template operator()<false>(w, window, kernel, kernel_rev, active, OffsetRange{0, 0});
         }
     }
     else {
