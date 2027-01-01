@@ -411,10 +411,11 @@ int main(int argc, char **argv)
                 continue;
             }
             const uint64_t index_size = std::filesystem::file_size(index_file);
-            RSHash index;
-            index.load(index_file);
             // the unique runs for locate_shift, stored with the index
             const bool shift = loc && t == 0;
+            RSHash index;
+            if (!shift && total_runs % 2 == 0) index.set_prefetch_min_bits(0);
+            index.load(index_file);
             if (shift) {
                 index.build_unique_runs(2);
                 index.save(index_file);

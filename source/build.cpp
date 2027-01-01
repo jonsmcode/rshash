@@ -1111,7 +1111,7 @@ void RSHash::build(const std::vector<seqan3::bitpacked_sequence<seqan3::dna4>>& 
     std::cout << (store_last_level ? "build last level...\n" : "no last level, dropped...\n") << freq_kmers << " frequent kmers\n";
     last_level(input, freq_skmers);
 
-    if(loc) {
+    if(loc || store_last_level) {
         // the minimisers of all kernels of the last level (with -t also of those without a stored k-mer/shape)
         constexpr size_t part_size = 1 << 12;
         build_last_level_filter(freq_skmers.size() / part_size + 1, [&](const size_t part, const std::function<void(uint64_t)> &add) {

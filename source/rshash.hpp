@@ -296,6 +296,11 @@ private:
         uint64_t key, dist, times;
         uint64_t rank, begin, end;
     };
+    // a window of the streaming lookup that waits for the last level
+    struct PendingWindow { QueryWindow window; uint64_t active; };
+    static constexpr size_t lookup_batch = 32;
+    template<int no_shapes, bool use_ht, bool locate>
+    inline uint64_t lookup_windows(const PendingWindow *, const size_t);
     template<int no_shapes>
     inline size_t last_level_probes(const QueryWindow &, const uint64_t, const uint32_t, Probe *);
     template<int no_shapes, bool use_ht>
@@ -307,12 +312,6 @@ private:
     const inline uint64_t get_word64(uint64_t pos);
     const inline uint64_t get_base(uint64_t pos);
     const inline void get_2words64(uint64_t pos, uint64_t &lo, uint64_t &hi);
-    template<int no_shapes, bool use_ht, bool locate, bool first_hit = false>
-    bool streaming_lookup1(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
-    template<int no_shapes, bool use_ht, bool locate, bool first_hit = false>
-    bool streaming_lookup2(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
-    template<int no_shapes, bool use_ht, bool locate, bool first_hit = false>
-    bool streaming_lookup3(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
     // the state of one level of the streaming locate: the rolling minimiser, the last minimisers that are stored
     // (with their offsets and text windows) and not stored on this level
     struct LocateLevel {
@@ -324,6 +323,17 @@ private:
         size_t no_minimiser = 0;
         uint64_t *offsets = nullptr, *buffer = nullptr;
     };
+    // the streaming lookup: the query window with its shapes, and the text window of the last match, which is extended
+    // along the query
+    template<int no_shapes>
+    struct LookupWindow { QueryWindow window; uint64_t kernel, kernel_rev; uint64_t shapes_fwd[2*std::max(no_shapes, 1)], shapes_rev[2*std::max(no_shapes, 1)]; };
+    struct TextMatch { uint64_t position, sequence_begin, sequence_end, window_lo, window_hi; bool forward; };
+    template<int l, int max_level, int no_shapes>
+    inline bool lookup_on_levels(LocateLevel *, LookupWindow<no_shapes> &, TextMatch &, bool &, const int64_t prepared_p = -2, const uint64_t prepared_n = 0);
+    template<int max_level, int no_shapes, bool use_ht, bool locate, bool ahead, bool first_hit>
+    bool streaming_lookup_levels(const seqan3::bitpacked_sequence<seqan3::dna4>&, uint64_t&, uint64_t&);
+    template<int max_level, int no_shapes, bool use_ht, bool locate>
+    void initialise_streaming_lookup();
     template<int l, int max_level, int no_shapes, bool ahead>
     inline bool locate_on_levels(LocateLevel *, const uint64_t, const uint64_t, const QueryWindow &, const uint64_t, const uint64_t, std::vector<uint64_t> &, uint64_t &, uint64_t &, FirstHit * = nullptr);
     template<int max_level, int no_shapes, bool use_ht, bool ahead, LocateMode mode = LocateMode::all>
@@ -626,6 +636,9 @@ public:
             }
         }
 
+        // the minimisers of the last level
+        const uint64_t filter_space = filter_last_level ? last_minimisers.bitCount() : 0;
+
         std::cout << "====== report ======\n";
         std::cout << "text length: " << N << "\n";
         std::cout << "textkmers: " << no_text_kmers <<  '\n';
@@ -655,6 +668,7 @@ public:
         std::cout << "offsets3: " << (double) no_skmers3*offset_width/no_text_kmers << "\n";
         std::cout << "offsets4: " << (double) no_kmers4*offset_width/no_text_kmers << "\n";
         std::cout << "Last_level: " << (double) freq_space/no_text_kmers << "\n";
+        std::cout << "last level filter: " << (double) filter_space/no_text_kmers << "\n";
         std::cout << "R_1: " << (double) r1.bitCount()/no_text_kmers << "\n";
         std::cout << "R_2: " << (double) r2.bitCount()/no_text_kmers << "\n";
         std::cout << "R_3: " << (double) r3.bitCount()/no_text_kmers << "\n";
@@ -662,7 +676,7 @@ public:
         std::cout << "S_2: " << (double) (no_skmers2+1)/no_text_kmers << "\n";
         std::cout << "S_3: " << (double) (no_skmers3+1)/no_text_kmers << "\n";
     
-        std::cout << "total: " << (double) (no_skmers1*offset_width+no_skmers2*offset_width+no_skmers3*offset_width+2*N+r1.bitCount()+r2.bitCount()+r3.bitCount()+no_skmers1+1+s1_select.bitCount()+no_skmers2+1+s2_select.bitCount()+no_skmers3+1+s3_select.bitCount()+endpoints.bitCount()+freq_space+(endpoints.size() >> 6))/no_text_kmers << "\n";
+        std::cout << "total: " << (double) (no_skmers1*offset_width+no_skmers2*offset_width+no_skmers3*offset_width+2*N+r1.bitCount()+r2.bitCount()+r3.bitCount()+no_skmers1+1+s1_select.bitCount()+no_skmers2+1+s2_select.bitCount()+no_skmers3+1+s3_select.bitCount()+endpoints.bitCount()+freq_space+filter_space+(endpoints.size() >> 6))/no_text_kmers << "\n";
     }
     std::vector<mask128_t> rand_text_kmers(const uint64_t n) {
         std::uniform_int_distribution<uint32_t> distr;
@@ -897,6 +911,67 @@ inline void RSHash::update_minimiser(const uint64_t kmer, const uint64_t kmer_rc
     }
 
     right_minimiser_position++;
+}
+
+
+// the kernel of a window and of its reverse complement, for the minimisers
+template<int no_shapes>
+inline void RSHash::kernel_of(const QueryWindow &window, uint64_t &kernel, uint64_t &kernel_rev)
+{
+    if constexpr (no_shapes > 0) {
+        kernel = (window.value & shapes.kernel_mask.lo) >> 2*shapes.overlap | ((window.value_hi & shapes.kernel_mask.hi) << shapes.kernel_length_lo);
+        kernel_rev = (window.value_rev & shapes.kernel_mask.lo) >> 2*shapes.overlap | ((window.value_rev_hi & shapes.kernel_mask.hi) << shapes.kernel_length_lo);
+    }
+    else {
+        kernel = window.value;
+        kernel_rev = window.value_rev;
+    }
+}
+
+
+// the lookups of a window (number w) in the canonical structures (k-mers, symmetric shapes) and the forward and reverse
+// structures of the other shapes (see number_symmetric), returns their number. without hash tables the only canonical
+// structure is the one of the k-mers, ri[0]
+template<int no_shapes>
+inline size_t RSHash::last_level_probes(const QueryWindow &window, const uint64_t active, const uint32_t w, Probe *probes)
+{
+    const auto [kmer, kmer_hi, kmer_rc, kmer_rc_hi] = window;
+    size_t no_probes = 0;
+
+    // the last level shapes (none: k-mers) and their placements within the query
+    const int no_ll_shapes = ll_shapes.size();
+    if(no_ll_shapes > 0) {
+        const uint64_t ll_active = last_level_active(active);
+        int i = 0;
+        // symmetric shapes: the reverse value is the reverse complement of the forward value (the reverse placement
+        // covers the same bases), so only the canonical value of the forward placement is looked up. its structure
+        // has the positions of both, i.e. the hits of the forward and of the reverse placement, except for a
+        // palindromic value (both placements hit the same positions), which counts twice as with a forward and a
+        // reverse structure
+        for(; i < number_symmetric; ++i) {
+            const Shape64 &shape = ll_shapes[i];
+            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
+            const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
+            if((ll_active >> (2*i)) & 1)
+                probes[no_probes++] = {true, static_cast<uint32_t>(i), w, std::min(shape_fwd, shape_rev), shape.w_dist_right, uint64_t{1} + (shape_fwd == shape_rev), 0, 0, 0};
+        }
+        for(; i < no_ll_shapes; ++i) {
+            const Shape64 &shape = ll_shapes[i];
+            // the shape values are only extracted when the last level is reached
+            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
+            const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
+            const uint32_t j = 2 * (i - number_symmetric);
+            // only the placements within the query (bit 2i forward, 2i+1 reverse of active)
+            if((ll_active >> (2*i)) & 1)
+                probes[no_probes++] = {false, j, w, shape_fwd, shape.w_dist_right, 1, 0, 0, 0};
+            if((ll_active >> (2*i + 1)) & 1)
+                probes[no_probes++] = {false, j + 1, w, shape_rev, shape.w_rev_dist_right, 1, 0, 0, 0};
+        }
+    }
+    else
+        probes[no_probes++] = {true, 0, w, std::min<uint64_t>(kmer, kmer_rc), 0, 1, 0, 0, 0};
+
+    return no_probes;
 }
 
 

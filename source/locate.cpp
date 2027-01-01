@@ -94,52 +94,6 @@ uint64_t RSHash::locate(const std::vector<mask128_t> &kmers, std::vector<uint64_
 }
 
 
-// the lookups of a window (number w) in the canonical structures (k-mers, symmetric shapes) and the forward and reverse
-// structures of the other shapes (see number_symmetric), returns their number. without hash tables the only canonical
-// structure is the one of the k-mers, ri[0]
-template<int no_shapes>
-inline size_t RSHash::last_level_probes(const QueryWindow &window, const uint64_t active, const uint32_t w, Probe *probes)
-{
-    const auto [kmer, kmer_hi, kmer_rc, kmer_rc_hi] = window;
-    size_t no_probes = 0;
-
-    // the last level shapes (none: k-mers) and their placements within the query
-    const int no_ll_shapes = ll_shapes.size();
-    if(no_ll_shapes > 0) {
-        const uint64_t ll_active = last_level_active(active);
-        int i = 0;
-        // symmetric shapes: the reverse value is the reverse complement of the forward value (the reverse placement
-        // covers the same bases), so only the canonical value of the forward placement is looked up. its structure
-        // has the positions of both, i.e. the hits of the forward and of the reverse placement, except for a
-        // palindromic value (both placements hit the same positions), which counts twice as with a forward and a
-        // reverse structure
-        for(; i < number_symmetric; ++i) {
-            const Shape64 &shape = ll_shapes[i];
-            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
-            const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
-            if((ll_active >> (2*i)) & 1)
-                probes[no_probes++] = {true, static_cast<uint32_t>(i), w, std::min(shape_fwd, shape_rev), shape.w_dist_right, uint64_t{1} + (shape_fwd == shape_rev), 0, 0, 0};
-        }
-        for(; i < no_ll_shapes; ++i) {
-            const Shape64 &shape = ll_shapes[i];
-            // the shape values are only extracted when the last level is reached
-            const uint64_t shape_fwd = _pext_u64(kmer, shape.w_mask.lo) | (_pext_u64(kmer_hi, shape.w_mask.hi) << shape.w_lo_weight);
-            const uint64_t shape_rev = _pext_u64(kmer_rc, shape.w_mask_rev.lo) | (_pext_u64(kmer_rc_hi, shape.w_mask_rev.hi) << shape.w_rev_lo_weight);
-            const uint32_t j = 2 * (i - number_symmetric);
-            // only the placements within the query (bit 2i forward, 2i+1 reverse of active)
-            if((ll_active >> (2*i)) & 1)
-                probes[no_probes++] = {false, j, w, shape_fwd, shape.w_dist_right, 1, 0, 0, 0};
-            if((ll_active >> (2*i + 1)) & 1)
-                probes[no_probes++] = {false, j + 1, w, shape_rev, shape.w_rev_dist_right, 1, 0, 0, 0};
-        }
-    }
-    else
-        probes[no_probes++] = {true, 0, w, std::min<uint64_t>(kmer, kmer_rc), 0, 1, 0, 0, 0};
-
-    return no_probes;
-}
-
-
 // adds the number of hits of every window to hits: all occurrences of all structures are counted (windows found by several
 // shapes are counted several times). from a key to its entries is a chain of cache misses. every step is taken for all
 // lookups before the next one, so that the chains overlap. the entries (sequence, position, orientation) are iterated over,
@@ -459,21 +413,6 @@ inline bool RSHash::locate_offsets(uint64_t *offsets, const size_t p, const size
             return access(window_start);
         },
         [&](const uint64_t pos, const uint64_t length) { return within_sequence(pos, length); });
-}
-
-
-// the kernel of a window and of its reverse complement, for the minimisers
-template<int no_shapes>
-inline void RSHash::kernel_of(const QueryWindow &window, uint64_t &kernel, uint64_t &kernel_rev)
-{
-    if constexpr (no_shapes > 0) {
-        kernel = (window.value & shapes.kernel_mask.lo) >> 2*shapes.overlap | ((window.value_hi & shapes.kernel_mask.hi) << shapes.kernel_length_lo);
-        kernel_rev = (window.value_rev & shapes.kernel_mask.lo) >> 2*shapes.overlap | ((window.value_rev_hi & shapes.kernel_mask.hi) << shapes.kernel_length_lo);
-    }
-    else {
-        kernel = window.value;
-        kernel_rev = window.value_rev;
-    }
 }
 
 
