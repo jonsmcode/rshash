@@ -73,12 +73,23 @@ void RSHash::initialise_boundary_blocks()
     }
 }
 
+void RSHash::initialise_common_masks()
+{
+    common_mask = common_mask_rev = windowmask;
+    for(int i = 0; i < number_shapes; i++) {
+        const Shape64 &shape = shapes.shapes[i];
+        common_mask = {common_mask.lo & shape.w_mask.lo, common_mask.hi & shape.w_mask.hi};
+        common_mask_rev = {common_mask_rev.lo & shape.w_mask_rev.lo, common_mask_rev.hi & shape.w_mask_rev.hi};
+    }
+}
+
 void RSHash::initialise_lookupfn()
 {
     // the placements of the hash table shapes are scanned as well (custom_ll_shapes)
     if(number_shapes > 0)
         borders = shape_borders(shapes, custom_ll_shapes ? ll_shapes : std::vector<Shape64>{});
     initialise_boundary_blocks();
+    initialise_common_masks();
 
     switch (number_shapes) {
     case 0:
@@ -638,216 +649,47 @@ inline bool RSHash::extend_in_text(uint64_t &text_pos, uint64_t start, uint64_t 
 }
 
 
+// whether an occurrence of the minimiser matches the query (at least one shape within its sequence), match is then its text window
 template<int level, int no_shapes>
-inline bool RSHash::check_shape(uint64_t *buffer, uint64_t offset,
-    const uint64_t kmer, const uint64_t kmer_rc, uint64_t* shapes_fwd, uint64_t* shapes_rev,
-    const size_t s, const size_t minimiser_pos,
-    bool &forward, uint64_t &text_pos, uint64_t &start_pos, uint64_t &end_pos,
-    uint64_t &text_kmer, uint64_t &text_kmer_hi)
+inline bool RSHash::lookup_texts(const LocateLevel &c, const LookupWindow<no_shapes> &query, TextMatch &match)
 {
-    size_t span;
-    if constexpr (level == 1)
-        span = span1;
-    else if constexpr (level == 2)
-        span = span2;
-    else if constexpr (level == 3)
-        span = span3;
+    const size_t span = this->span<level>();
+    // the windows that can hold the query: from the leftmost and from the rightmost occurrence of the minimiser in the query
+    const TextCandidate candidates[4] = {{span-1-c.left_position, true, false}, {c.left_position, false, true},
+                                         {c.right_position, true, false}, {span-1-c.right_position, false, true}};
+    const size_t no_candidates = c.left_position != span-1-c.right_position ? 4 : 2;
+    const Texts texts{c.buffer, c.stride};
 
-    auto check_candidate_fwd = [&](uint64_t candidate_lo, uint64_t candidate_hi, uint64_t query_lo, uint64_t query_hi,
-        uint64_t window, uint64_t window_hi,
-        uint64_t window_pos, uint64_t shape_pos, uint64_t shape_length) -> bool
-    {
-        if (candidate_lo == query_lo && candidate_hi == query_hi && check_overlap(shape_pos, start_pos, end_pos, shape_length)) {
-            forward = true;
-            text_pos = window_pos + window_size - 1;
-            text_kmer = window;
-            text_kmer_hi = window_hi;
-            return true;
+    return for_matching_offsets<no_shapes>(texts, c.no_minimiser, candidates, no_candidates, query.window, [&](const size_t i) {
+        for(size_t j = 0; j < no_candidates; j++) {
+            const bool forward = candidates[j].fwd;
+            mask128_t window = texts.window(i, candidates[j].pos);
+            window = {window.lo & windowmask.lo, window.hi & windowmask.hi};
+            const uint64_t position = c.offsets[i] - shapes.overlap + candidates[j].pos;
+            bool found = false;
+            if constexpr (no_shapes > 0) {
+                const uint64_t *values = forward ? query.shapes_fwd : query.shapes_rev;
+                for(int k = 0; k < no_shapes && !found; k++) {
+                    const Shape64 &shape = shapes.shapes[k];
+                    const mask128_t &mask = forward ? shape.w_mask : shape.w_mask_rev;
+                    found = (window.lo & mask.lo) == values[2*k] && (window.hi & mask.hi) == values[2*k + 1] &&
+                        check_overlap(position + (forward ? shape.w_dist_right : shape.w_rev_dist_right), match.sequence_begin, match.sequence_end, shape.length);
+                }
+            }
+            else
+                found = window.lo == (forward ? query.window.value : query.window.value_rev) &&
+                    check_overlap(position, match.sequence_begin, match.sequence_end, window_size);
+            if(found) {
+                // the last base of the window, or the first one: where it is extended
+                match.position = forward ? position + window_size - 1 : position;
+                match.window_lo = window.lo;
+                match.window_hi = window.hi;
+                match.forward = forward;
+                return true;
+            }
         }
         return false;
-    };
-    auto check_candidate_rev = [&](uint64_t candidate_lo, uint64_t candidate_hi, uint64_t query_lo, uint64_t query_hi,
-        uint64_t window, uint64_t window_hi,
-        uint64_t window_pos, uint64_t shape_pos, uint64_t shape_length) -> bool
-    {
-        if (candidate_lo == query_lo && candidate_hi == query_hi && check_overlap(shape_pos, start_pos, end_pos, shape_length)) {
-            forward = false;
-            text_pos = window_pos;
-            text_kmer = window;
-            text_kmer_hi = window_hi;
-            return true;
-        }
-        return false;
-    };
-
-    const uint64_t pos = span-1-minimiser_pos;
-    const uint64_t kmer_pos = offset + pos;
-    const uint64_t pos_rc = minimiser_pos;
-    const uint64_t kmer_pos_rc = offset + pos_rc;
-    const uint64_t window_lo = buffer[2*(s + pos)];
-    const uint64_t window_hi = buffer[2*(s + pos) + 1];
-    const uint64_t window_rc_lo = buffer[2*(s + pos_rc)];
-    const uint64_t window_rc_hi = buffer[2*(s + pos_rc) + 1];
-
-    if constexpr (no_shapes > 0) {
-        const uint64_t window_pos = kmer_pos - shapes.overlap;
-        const uint64_t window_pos_rc = kmer_pos_rc - shapes.overlap;
-
-        for(int i = 0; i < no_shapes; ++i) {
-            const Shape64 &shape = shapes.shapes[i];
-            uint64_t candidate_lo = window_lo & shape.w_mask.lo;
-            uint64_t candidate_hi = window_hi & shape.w_mask.hi;
-            if(check_candidate_fwd(candidate_lo, candidate_hi, shapes_fwd[2*i], shapes_fwd[2*i + 1], window_lo, window_hi, window_pos, window_pos + shape.w_dist_right, shape.length))
-                return true;
-
-            uint64_t candidate_rc_lo = window_rc_lo & shape.w_mask_rev.lo;
-            uint64_t candidate_rc_hi = window_rc_hi & shape.w_mask_rev.hi;
-            if(check_candidate_rev(candidate_rc_lo, candidate_rc_hi, shapes_rev[2*i], shapes_rev[2*i + 1], window_rc_lo, window_rc_hi, window_pos_rc, window_pos_rc + shape.w_rev_dist_right, shape.length))
-                return true;
-        }
-    }
-    else {
-        // k-mers (k <= 32) lie in the low word, the high word is 0
-        return check_candidate_fwd(window_lo, window_hi, kmer, 0, window_lo, window_hi, kmer_pos, kmer_pos, window_size)
-            || check_candidate_rev(window_rc_lo, window_rc_hi, kmer_rc, 0, window_rc_lo, window_rc_hi, kmer_pos_rc, kmer_pos_rc, window_size);
-    }
-
-    return false;
-}
-
-
-template<int level, int no_shapes>
-inline bool RSHash::check_shape2(uint64_t *buffer, uint64_t offset,
-    const uint64_t kmer, const uint64_t kmer_rc, uint64_t* shapes_fwd, uint64_t* shapes_rev,
-    const size_t s, const size_t left_minimiser_pos, const size_t right_minimiser_pos,
-    bool &forward, uint64_t &text_pos, uint64_t &start_pos, uint64_t &end_pos,
-    uint64_t &text_kmer_lo, uint64_t &text_kmer_hi)
-{
-    size_t span;
-    if constexpr (level == 1)
-        span = span1;
-    else if constexpr (level == 2)
-        span = span2;
-    else if constexpr (level == 3)
-        span = span3;
-
-    auto check_candidate_fwd = [&](uint64_t candidate_lo, uint64_t candidate_hi, uint64_t query_lo, uint64_t query_hi,
-        uint64_t window_lo, uint64_t window_hi,
-        uint64_t window_pos, uint64_t shape_pos, uint64_t shape_length) -> bool
-    {
-        if (candidate_lo == query_lo && candidate_hi == query_hi && check_overlap(shape_pos, start_pos, end_pos, shape_length)) {
-            forward = true;
-            text_pos = window_pos + window_size - 1;
-            text_kmer_lo = window_lo;
-            text_kmer_hi = window_hi;
-            return true;
-        }
-        return false;
-    };
-    auto check_candidate_rev = [&](uint64_t candidate_lo, uint64_t candidate_hi, uint64_t query_lo, uint64_t query_hi,
-        uint64_t window_lo, uint64_t window_hi,
-        uint64_t window_pos, uint64_t shape_pos, uint64_t shape_length) -> bool
-    {
-        if (candidate_lo == query_lo && candidate_hi == query_hi && check_overlap(shape_pos, start_pos, end_pos, shape_length)) {
-            forward = false;
-            text_pos = window_pos;
-            text_kmer_lo = window_lo;
-            text_kmer_hi = window_hi;
-            return true;
-        }
-        return false;
-    };
-
-    uint64_t left_pos = span-1-left_minimiser_pos;
-    uint64_t left_kmer_pos = offset + left_pos;
-    uint64_t left_pos_rc = left_minimiser_pos;
-    uint64_t left_kmer_pos_rc = offset + left_pos_rc;
-    uint64_t right_pos = right_minimiser_pos;
-    uint64_t right_kmer_pos = offset + right_pos;
-    uint64_t right_pos_rc = span-1-right_minimiser_pos;
-    uint64_t right_kmer_pos_rc = offset + right_pos_rc;
-    uint64_t left_window_lo = buffer[2*(s + left_pos)];
-    uint64_t left_window_hi = buffer[2*(s + left_pos) + 1];
-    uint64_t left_window_rev_lo = buffer[2*(s + left_pos_rc)];
-    uint64_t left_window_rev_hi = buffer[2*(s + left_pos_rc) + 1];
-    uint64_t right_window_lo = buffer[2*(s + right_pos)];
-    uint64_t right_window_hi = buffer[2*(s + right_pos) + 1];
-    uint64_t right_window_rev_lo = buffer[2*(s + right_pos_rc)];
-    uint64_t right_window_rev_hi = buffer[2*(s + right_pos_rc) + 1];
-
-    if constexpr (no_shapes > 0) {
-        const uint64_t left_window_pos = left_kmer_pos - shapes.overlap;
-        const uint64_t left_window_pos_rc = left_kmer_pos_rc - shapes.overlap;
-        const uint64_t right_window_pos = right_kmer_pos - shapes.overlap;
-        const uint64_t right_window_pos_rc = right_kmer_pos_rc - shapes.overlap;
-        for(int i = 0; i < no_shapes; ++i) {
-            const Shape64 &shape = shapes.shapes[i];
-
-            uint64_t left_candidate_lo = left_window_lo & shape.w_mask.lo;
-            uint64_t left_candidate_hi = left_window_hi & shape.w_mask.hi;
-            if(check_candidate_fwd(left_candidate_lo, left_candidate_hi, shapes_fwd[2*i], shapes_fwd[2*i + 1], left_window_lo, left_window_hi, left_window_pos, left_window_pos + shape.w_dist_right, shape.length))
-                return true;
-
-            uint64_t left_candidate_rc_lo = left_window_rev_lo & shape.w_mask_rev.lo;
-            uint64_t left_candidate_rc_hi = left_window_rev_hi & shape.w_mask_rev.hi;
-            if(check_candidate_rev(left_candidate_rc_lo, left_candidate_rc_hi, shapes_rev[2*i], shapes_rev[2*i + 1], left_window_rev_lo, left_window_rev_hi, left_window_pos_rc, left_window_pos_rc + shape.w_rev_dist_right, shape.length))
-                return true;
-
-            uint64_t right_candidate_lo = right_window_lo & shape.w_mask.lo;
-            uint64_t right_candidate_hi = right_window_hi & shape.w_mask.hi;
-            if(check_candidate_fwd(right_candidate_lo, right_candidate_hi, shapes_fwd[2*i], shapes_fwd[2*i + 1], right_window_lo, right_window_hi, right_window_pos, right_window_pos + shape.w_dist_right, shape.length))
-                return true;
-
-            uint64_t right_candidate_rc_lo = right_window_rev_lo & shape.w_mask_rev.lo;
-            uint64_t right_candidate_rc_hi = right_window_rev_hi & shape.w_mask_rev.hi;
-            if(check_candidate_rev(right_candidate_rc_lo, right_candidate_rc_hi, shapes_rev[2*i], shapes_rev[2*i + 1], right_window_rev_lo, right_window_rev_hi, right_window_pos_rc, right_window_pos_rc + shape.w_rev_dist_right, shape.length))
-                return true;
-        }
-    }
-    else {
-        // k-mers (k <= 32) lie in the low word, the high word is 0
-        return check_candidate_fwd(left_window_lo, left_window_hi, kmer, 0, left_window_lo, left_window_hi, left_kmer_pos, left_kmer_pos, window_size) ||
-                check_candidate_rev(left_window_rev_lo, left_window_rev_hi, kmer_rc, 0, left_window_rev_lo, left_window_rev_hi, left_kmer_pos_rc, left_kmer_pos_rc, window_size) ||
-                check_candidate_fwd(right_window_lo, right_window_hi, kmer, 0, right_window_lo, right_window_hi, right_kmer_pos, right_kmer_pos, window_size) ||
-                check_candidate_rev(right_window_rev_lo, right_window_rev_hi, kmer_rc, 0, right_window_rev_lo, right_window_rev_hi, right_kmer_pos_rc, right_kmer_pos_rc, window_size);
-    }
-
-    return false;
-}
-
-
-
-template<int level, int no_shapes>
-inline bool RSHash::lookup_buffer128(uint64_t* buffer, uint64_t *offsets, const size_t no_skmers,
-    const uint64_t kmer, const uint64_t kmer_rc, uint64_t* shapes_fwd, uint64_t* shapes_rev,
-    uint64_t &text_pos, const size_t left_minimiser_pos, const size_t right_minimiser_pos,
-    bool &forward, uint64_t &start_pos, uint64_t &end_pos, uint64_t &text_kmer_lo, uint64_t &text_kmer_hi)
-{
-    size_t span;
-    if constexpr (level == 1)
-        span = span1;
-    if constexpr (level == 2)
-        span = span2;
-    if constexpr (level == 3)
-        span = span3;
-
-    size_t s = 0;
-    if(left_minimiser_pos != span-1-right_minimiser_pos) {
-        for(size_t i = 0; i < no_skmers; i++) {
-            if(check_shape2<level, no_shapes>(buffer, offsets[i], kmer, kmer_rc, shapes_fwd, shapes_rev, s, left_minimiser_pos, right_minimiser_pos, forward, text_pos, start_pos, end_pos, text_kmer_lo, text_kmer_hi))
-                return true;
-            s += span;
-        }
-    }
-    else {
-        for(size_t i = 0; i < no_skmers; i++) {
-            if(check_shape<level, no_shapes>(buffer, offsets[i], kmer, kmer_rc, shapes_fwd, shapes_rev, s, left_minimiser_pos, forward, text_pos, start_pos, end_pos, text_kmer_lo, text_kmer_hi))
-                return true;
-            s += span;
-        }
-    }
-    
-    return false;
+    });
 }
 
 
@@ -880,8 +722,8 @@ inline bool RSHash::lookup_on_levels(LocateLevel *levels, LookupWindow<no_shapes
         else if((on_level = level_r<l>().contains(c.minimiser, rank)))
             minimiser_range<l>(rank, p, n);
         if(on_level) {
-            // the windows of all offsets are read into the buffer
-            fill_buffer128<l>(c.offsets, c.buffer, p, n);
+            // the text of all offsets is read into the buffer
+            read_texts<l>(c.offsets, {c.buffer, c.stride}, p, n);
             c.no_minimiser = n;
             c.current_pos = c.minimiser;
         }
@@ -896,8 +738,7 @@ inline bool RSHash::lookup_on_levels(LocateLevel *levels, LookupWindow<no_shapes
     if(on_level) {
         for(int i = l; i < max_level; i++)
             levels[i].rolling = false;
-        found = lookup_buffer128<l, no_shapes>(c.buffer, c.offsets, c.no_minimiser, query.window.value, query.window.value_rev, query.shapes_fwd, query.shapes_rev,
-            match.position, c.left_position, c.right_position, match.forward, match.sequence_begin, match.sequence_end, match.window_lo, match.window_hi);
+        found = lookup_texts<l, no_shapes>(c, query, match);
         return true;
     }
     if constexpr (l < max_level)
@@ -926,16 +767,17 @@ bool RSHash::streaming_lookup_levels(const seqan3::bitpacked_sequence<seqan3::dn
         return false;
 
     LocateLevel levels[max_level];
-    levels[0].offsets = scratch<0>(m_thres1);
-    levels[0].buffer = scratch<3>(2*(m_thres1 * span1));
-    if constexpr (max_level > 1) {
-        levels[1].offsets = scratch<1>(m_thres2);
-        levels[1].buffer = scratch<4>(2*(m_thres2 * span2));
-    }
-    if constexpr (max_level > 2) {
-        levels[2].offsets = scratch<2>(m_thres3);
-        levels[2].buffer = scratch<5>(2*(m_thres3 * span3));
-    }
+    auto set_memory = [](LocateLevel &c, uint64_t *const memory, const size_t stride) {
+        c.stride = stride;
+        c.offsets = memory;
+        c.buffer = memory + stride;
+    };
+    const auto stride = [](const size_t n) { return (n + 7) / 8 * 8; };   // see Texts
+    set_memory(levels[0], scratch<0>(4 * stride(m_thres1)), stride(m_thres1));
+    if constexpr (max_level > 1)
+        set_memory(levels[1], scratch<1>(4 * stride(m_thres2)), stride(m_thres2));
+    if constexpr (max_level > 2)
+        set_memory(levels[2], scratch<2>(4 * stride(m_thres3)), stride(m_thres3));
 
     // the windows of the (padded) query, one base after the other
     const uint64_t *bases = query.raw_data().data();
@@ -1021,6 +863,44 @@ bool RSHash::streaming_lookup_levels(const seqan3::bitpacked_sequence<seqan3::dn
     LookupWindow<no_shapes> current;
     TextMatch match;
     bool found = false;
+    int64_t next_run = 0;   // the next window for which the following bases are compared at once
+    // window w is found at match: the following windows that agree with the text in all bases are found as well. returns
+    // their number
+    auto extend_run = [&](const int64_t w) -> int64_t {
+        const int64_t q = w - pad_left;
+        // text position of the first base of the query window
+        const uint64_t start = no_shapes == 0 || match.forward ? match.position : match.position + size - 1;
+        const int64_t max = std::min({(no_shapes == 0 ? no_windows - 1 : std::min(no_windows - 1, borders.last_all_minus_L + query_length)) - w, query_length - q - size,
+            match.forward ? (int64_t) match.sequence_end - 1 - (int64_t) match.position : (int64_t) match.position - (int64_t) match.sequence_begin});
+        if(max <= 0)
+            return 0;
+        int64_t n;
+        if constexpr (no_shapes == 0) {
+            // all bases of the window agree
+            n = matching_bases(query, q + size, match.forward ? start + 1 : start - 1, match.forward, max);
+            next_run = w + size + n + 1;
+        }
+        else {
+            // the window can differ from the text in the other bases. then it is tried again when they are left behind
+            const uint64_t first = match.forward ? match.position - size + 1 : start;
+            if(match.forward ? first < match.sequence_begin : first >= match.sequence_end)
+                return 0;
+            const int64_t same = matching_bases(query, q, first, match.forward, size + max);
+            next_run = w + same + 1;
+            n = same - size;
+        }
+        if(n <= 0)
+            return 0;
+        match.position += match.forward ? n : -n;
+        const QueryWindow window = window_of(query, q + n);
+        match.window_lo = match.forward ? window.value : window.value_rev;
+        match.window_hi = match.forward ? window.value_hi : window.value_rev_hi;
+        if(q + n + size > next_base) {
+            rolling = window;
+            next_base = q + n + size;
+        }
+        return n;
+    };
     for(int64_t w = 0; w < no_windows; w++) {
         if constexpr (ahead) {
             if(w >= block_end && !found) {
@@ -1096,6 +976,16 @@ bool RSHash::streaming_lookup_levels(const seqan3::bitpacked_sequence<seqan3::dn
         if constexpr (first_hit) {
             if(occurences)
                 break;
+        }
+        if(found && w >= next_run && (no_shapes == 0 || (active == borders.all && w >= pad_left))) {
+            if(const int64_t n = extend_run(w); n > 0) {
+                occurences += n;
+                extensions += n;
+                w += n;
+                for(auto &c : levels)
+                    c.rolling = false;
+                block_size = first_block_size;
+            }
         }
     }
     if(no_pending > 0)

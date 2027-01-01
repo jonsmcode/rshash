@@ -54,13 +54,6 @@ void RSHash::initialise_locatefn_dispatch()
 
 void RSHash::initialise_locatefn()
 {
-    common_mask = common_mask_rev = windowmask;
-    for(int i = 0; i < number_shapes; i++) {
-        const Shape64 &shape = shapes.shapes[i];
-        common_mask = {common_mask.lo & shape.w_mask.lo, common_mask.hi & shape.w_mask.hi};
-        common_mask_rev = {common_mask_rev.lo & shape.w_mask_rev.lo, common_mask_rev.hi & shape.w_mask_rev.hi};
-    }
-
     switch (number_shapes) {
     case 0:
         initialise_locatefn_dispatch<0>();
@@ -391,42 +384,12 @@ inline bool RSHash::locate_windows(const uint64_t *offsets, const size_t no_mini
         }
     };
 
-#if defined(__AVX512F__) && defined(__AVX512VBMI2__)
-    if(texts && no_minimiser > 1) {
-        // the bases that all shapes compare, forward and reverse complement
-        const mask128_t common = no_shapes > 0 ? common_mask : windowmask, common_rev = no_shapes > 0 ? common_mask_rev : windowmask;
-        const __m512i value = _mm512_set1_epi64(query.value), value_rev = _mm512_set1_epi64(query.value_rev);
-        const __m512i value_hi = _mm512_set1_epi64(query.value_hi), value_rev_hi = _mm512_set1_epi64(query.value_rev_hi);
-        const __m512i mask = _mm512_set1_epi64(common.lo), mask_rev = _mm512_set1_epi64(common_rev.lo);
-        const __m512i mask_hi = _mm512_set1_epi64(common.hi), mask_rev_hi = _mm512_set1_epi64(common_rev.hi);
-        const bool wide = no_shapes > 0 && window_size > 32;
-        __m512i shifts[4];
-        for(size_t c = 0; c < no_candidates; c++)
-            shifts[c] = _mm512_set1_epi64(2 * candidates[c].pos);
-        for(size_t i = 0; i < no_minimiser; i += 8) {
-            const __mmask8 valid = no_minimiser - i >= 8 ? 0xFF : 0xFF >> (8 - (no_minimiser - i));
-            const __m512i w0 = _mm512_loadu_si512(texts->words + i), w1 = _mm512_loadu_si512(texts->words + texts->stride + i);
-            const __m512i w2 = _mm512_loadu_si512(texts->words + 2 * texts->stride + i);
-            unsigned any = 0;
-            for(size_t c = 0; c < no_candidates; c++) {
-                const __m512i lo = _mm512_shrdv_epi64(w0, w1, shifts[c]);
-                // (x ^ value) & mask
-                __m512i fwd = _mm512_ternarylogic_epi64(lo, value, mask, 0x28), rc = _mm512_ternarylogic_epi64(lo, value_rev, mask_rev, 0x28);
-                if(wide) {
-                    const __m512i hi = _mm512_shrdv_epi64(w1, w2, shifts[c]);
-                    fwd = _mm512_or_si512(fwd, _mm512_ternarylogic_epi64(hi, value_hi, mask_hi, 0x28));
-                    rc = _mm512_or_si512(rc, _mm512_ternarylogic_epi64(hi, value_rev_hi, mask_rev_hi, 0x28));
-                }
-                any |= (candidates[c].fwd ? _mm512_testn_epi64_mask(fwd, fwd) : 0) | (candidates[c].rc ? _mm512_testn_epi64_mask(rc, rc) : 0);
-            }
-            for(any &= valid; any; any &= any - 1)
-                check_offset(i + std::countr_zero(any));
-        }
-        return found;
-    }
-#endif
-    for(size_t i = 0; i < no_minimiser; i++)
-        check_offset(i);
+    // (a single offset is checked directly)
+    if(texts && no_minimiser > 1)
+        for_matching_offsets<no_shapes>(*texts, no_minimiser, candidates, no_candidates, query, [&](const size_t i) { check_offset(i); return false; });
+    else
+        for(size_t i = 0; i < no_minimiser; i++)
+            check_offset(i);
 
     return found;
 }
@@ -746,8 +709,40 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
         // ahead: while windows are searched they are prepared in blocks, first of 8, then of 32 and 128 windows: after a
         // match the windows will most likely be shifted, and what was prepared is not needed
         int64_t shift_block_size = 8;
+        int64_t next_run = 0;   // the next window for which the following bases are compared at once
         int64_t block_begin = 0, block_end = 0;
         bool shifted = false;
+
+        // window w has the unique hit at the anchor: the following windows that agree with the text in all bases and lie in the
+        // same run have one as well. returns their number. not inlined: it is rarely called from the loop below
+        auto extend_run = [&](const int64_t w, const uint64_t position, const uint64_t hits) __attribute__((noinline)) -> int64_t {
+            const int64_t q = w - pad_left;
+            if(q < 0)
+                return 0;
+            const int64_t max = std::min({(no_shapes == 0 ? no_windows - 1 : std::min(no_windows - 1, borders.last_all_minus_L + query_length)) - w, query_length - q - size,
+                (int64_t) std::min<uint64_t>(forward ? run_end - 1 - position : position - run_begin, 1 << 30), forward ? text_end - anchor : anchor});
+            if(max <= 0)
+                return 0;
+            const int64_t same = matching_bases(query, q, forward ? anchor : anchor + size - 1, forward, size + max);
+            next_run = w + same + 1;
+            const int64_t n = same - size;
+            if(n <= 0)
+                return 0;
+            found_kmers += n;
+            shifted_windows += n;
+            if(hits <= max_hits) [[likely]]
+                no_positions += n * hits;
+            else
+                skipped_windows += n;
+            for(int64_t i = 1; i <= n; i++)
+                do_not_optimize(forward ? position + i : position - i); // positions.push_back(...)
+            anchor += forward ? n : -n;
+            if(q + n + size > next_base) {
+                rolling = window_of(query, q + n);
+                next_base = q + n + size;
+            }
+            return n;
+        };
 
         for(int64_t w = 0; w < no_windows; w++) {
             if constexpr (ahead) {
@@ -817,6 +812,8 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
                             skipped_windows++;
                         for(auto &c : levels)
                             c.rolling = false;
+                        if(w >= next_run && (no_shapes == 0 || active == borders.all))
+                            w += extend_run(w, position, hits);
                         continue;
                     }
                 }

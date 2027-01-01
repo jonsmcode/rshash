@@ -267,21 +267,7 @@ private:
     inline void update_minimiser(const uint64_t, const uint64_t, uint64_t&, size_t &, size_t &);
     template<int level, int no_shapes>
     inline bool check(const uint64_t*, const uint64_t*, uint64_t*, const size_t, const size_t, const size_t, const size_t);
-    template<int level, int no_shapes>
-    inline bool check_shape(uint64_t *, uint64_t, const uint64_t, const uint64_t, uint64_t*, uint64_t*, const size_t, const size_t, bool &, uint64_t &, uint64_t &, uint64_t &, uint64_t &, uint64_t &);
-    template<int level, int no_shapes>
-    inline bool check_shape2(uint64_t *, uint64_t, const uint64_t, const uint64_t, uint64_t*, uint64_t*, const size_t, const size_t, const size_t, bool &, uint64_t &, uint64_t &, uint64_t &, uint64_t &, uint64_t &);
-    template<int level>
-    inline void fill_buffer128(uint64_t *, uint64_t *, size_t, size_t);
     inline bool check_overlap(uint64_t, uint64_t &, uint64_t &, uint64_t);
-    template<int level, int no_shapes>
-    inline bool check_minimiser_pos(uint64_t*, uint64_t, const uint64_t, const uint64_t, uint64_t*, uint64_t*, const size_t, const size_t, bool &, uint64_t &, uint64_t &, uint64_t &, uint64_t &, uint64_t &);
-    template<int level, int no_shapes>
-    inline bool check_minimiser_pos2(uint64_t*, uint64_t, const uint64_t, const uint64_t, uint64_t*, uint64_t*, const size_t, const size_t, const size_t, bool &, uint64_t &, uint64_t &, uint64_t &, uint64_t &, uint64_t &);
-    template<int level, int no_shapes>
-    inline bool lookup_buffer(uint64_t *, uint64_t *, const size_t, const uint64_t, const uint64_t, uint64_t*, uint64_t*, uint64_t &, const size_t, const size_t, bool &, uint64_t &, uint64_t &, uint64_t &, uint64_t &);
-    template<int level, int no_shapes>
-    inline bool lookup_buffer128(uint64_t*, uint64_t *, const size_t, const uint64_t, const uint64_t, uint64_t*, uint64_t*, uint64_t &, const size_t, const size_t, bool &, uint64_t &, uint64_t &, uint64_t &, uint64_t &);
     template<int no_shapes, bool use_ht, bool locate>
     inline bool lookup_last_level(const uint64_t, const uint64_t, const uint64_t, const uint64_t, const uint64_t active = ~uint64_t{0});
     // a window of the query (lo, hi word) and its reverse complement
@@ -320,7 +306,7 @@ private:
         bool on_last_level = true;   // last level of the cascade: current_neg is in last_minimisers
         size_t no_minimiser = 0;
         uint64_t *offsets = nullptr, *buffer = nullptr;
-        size_t stride = 0;   // locate: see Texts
+        size_t stride = 0;   // see Texts
     };
     // the text of the windows of each offset i, 96 bases: words[i], words[stride + i], words[2*stride + i]
     struct Texts {
@@ -334,11 +320,20 @@ private:
     };
     template<int level>
     inline void read_texts(uint64_t *, const Texts, size_t, size_t);
+    // a window of an occurrence of the minimiser that can hold the query, forward and/or as reverse complement
+    struct TextCandidate { size_t pos; bool fwd, rc; };
+    template<int no_shapes, typename Candidate, typename F>
+    inline bool for_matching_offsets(const Texts &, const size_t, const Candidate *, const size_t, const QueryWindow &, F &&);
+    inline int64_t matching_bases(const seqan3::bitpacked_sequence<seqan3::dna4> &, const int64_t, const uint64_t, const bool, const int64_t);
+    inline QueryWindow window_of(const seqan3::bitpacked_sequence<seqan3::dna4> &, const int64_t);
+    void initialise_common_masks();
     // the streaming lookup: the query window with its shapes, and the text window of the last match, which is extended
     // along the query
     template<int no_shapes>
     struct LookupWindow { QueryWindow window; uint64_t kernel, kernel_rev; uint64_t shapes_fwd[2*std::max(no_shapes, 1)], shapes_rev[2*std::max(no_shapes, 1)]; };
     struct TextMatch { uint64_t position, sequence_begin, sequence_end, window_lo, window_hi; bool forward; };
+    template<int level, int no_shapes>
+    inline bool lookup_texts(const LocateLevel &, const LookupWindow<no_shapes> &, TextMatch &);
     template<int l, int max_level, int no_shapes>
     inline bool lookup_on_levels(LocateLevel *, LookupWindow<no_shapes> &, TextMatch &, bool &, const int64_t prepared_p = -2, const uint64_t prepared_n = 0);
     template<int max_level, int no_shapes, bool use_ht, bool locate, bool ahead, bool first_hit>
@@ -761,6 +756,82 @@ inline void RSHash::read_offsets(uint64_t *offsets, size_t p, size_t N)
     }
 }
 
+// calls f(i) for the occurrences i < no_minimiser of a minimiser that agree with the query in the bases that all shapes
+// compare (k-mers: in all), in at least one of the candidate windows, until f returns true. returns whether it did
+// always inlined: as a function of its own it made the locate of 31-mers up to 20% slower
+template<int no_shapes, typename Candidate, typename F>
+[[gnu::always_inline]]
+inline bool RSHash::for_matching_offsets(const Texts &texts, const size_t no_minimiser, const Candidate *candidates, const size_t no_candidates,
+    const QueryWindow &query, F &&f)
+{
+#if defined(__AVX512F__) && defined(__AVX512VBMI2__)
+    // most occurrences do not match, they are skipped eight at a time
+    if(no_minimiser > 1) {
+        const __m512i value = _mm512_set1_epi64(query.value), value_rev = _mm512_set1_epi64(query.value_rev);
+        const __m512i value_hi = _mm512_set1_epi64(query.value_hi), value_rev_hi = _mm512_set1_epi64(query.value_rev_hi);
+        const __m512i mask = _mm512_set1_epi64(common_mask.lo), mask_rev = _mm512_set1_epi64(common_mask_rev.lo);
+        const __m512i mask_hi = _mm512_set1_epi64(common_mask.hi), mask_rev_hi = _mm512_set1_epi64(common_mask_rev.hi);
+        const bool wide = no_shapes > 0 && window_size > 32;
+        __m512i shifts[4];
+        for(size_t c = 0; c < no_candidates; c++)
+            shifts[c] = _mm512_set1_epi64(2 * candidates[c].pos);
+        for(size_t i = 0; i < no_minimiser; i += 8) {
+            const __mmask8 valid = no_minimiser - i >= 8 ? 0xFF : 0xFF >> (8 - (no_minimiser - i));
+            const __m512i w0 = _mm512_loadu_si512(texts.words + i), w1 = _mm512_loadu_si512(texts.words + texts.stride + i);
+            const __m512i w2 = _mm512_loadu_si512(texts.words + 2 * texts.stride + i);
+            unsigned any = 0;
+            for(size_t c = 0; c < no_candidates; c++) {
+                const __m512i lo = _mm512_shrdv_epi64(w0, w1, shifts[c]);
+                // (x ^ value) & mask
+                __m512i fwd = _mm512_ternarylogic_epi64(lo, value, mask, 0x28), rc = _mm512_ternarylogic_epi64(lo, value_rev, mask_rev, 0x28);
+                if(wide) {
+                    const __m512i hi = _mm512_shrdv_epi64(w1, w2, shifts[c]);
+                    fwd = _mm512_or_si512(fwd, _mm512_ternarylogic_epi64(hi, value_hi, mask_hi, 0x28));
+                    rc = _mm512_or_si512(rc, _mm512_ternarylogic_epi64(hi, value_rev_hi, mask_rev_hi, 0x28));
+                }
+                any |= (candidates[c].fwd ? _mm512_testn_epi64_mask(fwd, fwd) : 0) | (candidates[c].rc ? _mm512_testn_epi64_mask(rc, rc) : 0);
+            }
+            for(any &= valid; any; any &= any - 1)
+                if(f(i + std::countr_zero(any)))
+                    return true;
+        }
+        return false;
+    }
+#endif
+    for(size_t i = 0; i < no_minimiser; i++)
+        if(f(i))
+            return true;
+    return false;
+}
+
+// the window of the query that starts at base q (it lies within the query) and its reverse complement
+inline RSHash::QueryWindow RSHash::window_of(const seqan3::bitpacked_sequence<seqan3::dna4> &query, const int64_t q)
+{
+    const uint64_t *bases = query.raw_data().data();
+    const uint64_t i = q >> 5, shift = (q & 31) << 1, last = (query.size() - 1) >> 5;
+    const uint64_t w0 = bases[i], w1 = i + 1 <= last ? bases[i + 1] : 0, w2 = i + 2 <= last ? bases[i + 2] : 0;
+    const mask128_t window{(w0 >> shift | w1 << 1 << (63 - shift)) & windowmask.lo, (w1 >> shift | w2 << 1 << (63 - shift)) & windowmask.hi};
+    const mask128_t window_rc = crc128(window, window_size);
+    return {window.lo, window.hi, window_rc.lo, window_rc.hi};
+}
+
+// how many bases of the query from base q on agree with the text from position pos on, or with the reverse complement of the
+// text from pos downwards, at most max (the query and the text have as many): 32 bases at a time
+inline int64_t RSHash::matching_bases(const seqan3::bitpacked_sequence<seqan3::dna4> &query, const int64_t q, const uint64_t pos, const bool forward, const int64_t max)
+{
+    const uint64_t *bases = query.raw_data().data();
+    const int64_t last = (query.size() - 1) >> 5;
+    const uint64_t shift = (q & 31) << 1;
+    int64_t n = 0;
+    for(int64_t i = q >> 5; n < max; i++, n += 32) {
+        const uint64_t word = bases[i] >> shift | (i < last ? bases[i + 1] : 0) << 1 << (63 - shift);
+        const uint64_t difference = word ^ (forward ? get_word64(pos + n) : rc64(get_word64(pos - n - 31)));
+        if(difference)
+            return std::min<int64_t>(max, n + (std::countr_zero(difference) >> 1));
+    }
+    return max;
+}
+
 // the offsets and their text (see Texts)
 template<int level>
 inline void RSHash::read_texts(uint64_t *offsets, const Texts texts, size_t p, size_t N)
@@ -779,39 +850,6 @@ inline void RSHash::read_texts(uint64_t *offsets, const Texts texts, size_t p, s
         }
         for(int j = 0; j < 3; j++)
             texts.words[j * texts.stride + i] = w[j] >> shift | w[j + 1] << 1 << (63 - shift);
-    }
-}
-
-// the span windows of each minimiser occurrence
-template<int level>
-inline void RSHash::fill_buffer128(uint64_t *offsets, uint64_t *buffer, size_t p, size_t N)
-{
-    const uint64_t span = this->span<level>();
-    const uint64_t overlap = shapes.overlap, shift = windowshift, size = window_size;
-    const mask128_t mask = windowmask;
-    read_offsets<level>(offsets, p, N);
-
-    for(uint64_t i = 0; i < N; i++) {
-        const uint64_t s = offsets[i] - overlap;
-        uint64_t window_lo = get_word64(s) & mask.lo;
-        uint64_t window_hi = get_word64(s + 32) & mask.hi;
-        uint64_t bits = get_word64(s + size); // assert span + overlap <= 32
-
-        *buffer++ = window_lo;
-        *buffer++ = window_hi;
-        for(uint64_t j = 1; j < span; j++) {
-            const uint64_t next_base = bits & 3ULL;
-            bits >>= 2;
-            if(size <= 32)
-                // the window lies in the low word, its last base at windowshift
-                window_lo = (window_lo >> 2) | (next_base << shift);
-            else {
-                window_lo = (window_lo >> 2) | (window_hi << 62);
-                window_hi = (window_hi >> 2) | (next_base << shift);
-            }
-            *buffer++ = window_lo;
-            *buffer++ = window_hi;
-        }
     }
 }
 
