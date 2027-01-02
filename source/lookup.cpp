@@ -660,9 +660,11 @@ inline bool RSHash::lookup_texts(const LocateLevel &c, const LookupWindow<no_sha
     const size_t no_candidates = c.left_position != span-1-c.right_position ? 4 : 2;
     const Texts texts{c.buffer, c.stride};
 
-    return for_matching_offsets<no_shapes>(texts, c.no_minimiser, candidates, no_candidates, query.window, [&](const size_t i) {
+    return for_matching_offsets<no_shapes>(texts, c.no_minimiser, candidates, no_candidates, query.window, [&](const size_t i, const auto agrees) {
         for(size_t j = 0; j < no_candidates; j++) {
             const bool forward = candidates[j].fwd;
+            if(!agrees(j, forward))
+                continue;
             mask128_t window = texts.window(i, candidates[j].pos);
             window = {window.lo & windowmask.lo, window.hi & windowmask.hi};
             const uint64_t position = c.offsets[i] - shapes.overlap + candidates[j].pos;

@@ -350,17 +350,24 @@ template<int level, int no_shapes, typename WindowAt, typename InSequence>
     };
 
     bool found = false;
-    auto check_offset = [&](const size_t i) {
+    // agrees: see for_matching_offsets. not inlined: most offsets do not get here, and inlined it made 31-mers up to 25% slower
+    auto check_offset = [&](const size_t i, const auto agrees) __attribute__((noinline)) {
         uint64_t window_start = offsets[i];
         if constexpr (no_shapes > 0)
             window_start -= shapes.overlap;
 
         for(size_t c = 0; c < no_candidates; c++) {
             const Candidate &candidate = candidates[c];
-            const mask128_t window = window_at(i, candidate.pos);
+            if(!(candidate.fwd && agrees(c, true)) && !(candidate.rc && agrees(c, false)))
+                continue;
+            const mask128_t window = no_shapes == 0 ? mask128_t{0, 0} : window_at(i, candidate.pos);
             const uint64_t window_pos = window_start + candidate.pos;
-            auto matches = [&](const bool fwd, const bool rc) {
-                return match_window<no_shapes>(window.lo, window.hi, window_pos, fwd, rc, query, active, in_sequence);
+            auto matches = [&](const bool fwd, const bool rc) -> uint64_t {
+                // k-mers agree in all bases
+                if constexpr (no_shapes == 0)
+                    return ((fwd && agrees(c, true)) || (rc && agrees(c, false))) && in_sequence(window_pos, window_size);
+                else
+                    return match_window<no_shapes>(window.lo, window.hi, window_pos, fwd, rc, query, active, in_sequence);
             };
 
             // a match from a left minimiser occurrence always counts, a match from a right one only if
@@ -392,10 +399,13 @@ template<int level, int no_shapes, typename WindowAt, typename InSequence>
 
     // (a single offset is checked directly)
     if(texts && no_minimiser > 1)
-        for_matching_offsets<no_shapes>(*texts, no_minimiser, candidates, no_candidates, query, [&](const size_t i) { check_offset(i); return false; });
+        for_matching_offsets<no_shapes>(*texts, no_minimiser, candidates, no_candidates, query, [&](const size_t i, const auto agrees) { check_offset(i, agrees); return false; });
     else
         for(size_t i = 0; i < no_minimiser; i++)
-            check_offset(i);
+            check_offset(i, [&](const size_t c, const bool forward) {
+                const mask128_t window = window_at(i, candidates[c].pos);
+                return no_shapes > 0 || window.lo == (forward ? query.value : query.value_rev);
+            });
 
     return found;
 }

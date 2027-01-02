@@ -763,8 +763,9 @@ inline void RSHash::read_offsets(uint64_t *offsets, size_t p, size_t N)
     }
 }
 
-// calls f(i) for the occurrences i < no_minimiser of a minimiser that agree with the query in the bases that all shapes
-// compare (k-mers: in all), in at least one of the candidate windows, until f returns true. returns whether it did
+// calls f(i, agrees) for the occurrences i < no_minimiser of a minimiser that agree with the query in the bases that all shapes
+// compare (k-mers: in all), in at least one of the candidate windows, until f returns true. returns whether it did.
+// agrees(c, forward): whether candidate c does in this orientation (only for the orientations of the candidate)
 // always inlined: as a function of its own it made the locate of 31-mers up to 20% slower
 template<int no_shapes, typename Candidate, typename F>
 [[gnu::always_inline]]
@@ -787,6 +788,7 @@ inline bool RSHash::for_matching_offsets(const Texts &texts, const size_t no_min
             const __m512i w0 = _mm512_loadu_si512(texts.words + i), w1 = _mm512_loadu_si512(texts.words + texts.stride + i);
             const __m512i w2 = _mm512_loadu_si512(texts.words + 2 * texts.stride + i);
             unsigned any = 0;
+            unsigned agree[4][2];
             for(size_t c = 0; c < no_candidates; c++) {
                 const __m512i lo = _mm512_shrdv_epi64(w0, w1, shifts[c]);
                 // (x ^ value) & mask
@@ -796,18 +798,29 @@ inline bool RSHash::for_matching_offsets(const Texts &texts, const size_t no_min
                     fwd = _mm512_or_si512(fwd, _mm512_ternarylogic_epi64(hi, value_hi, mask_hi, 0x28));
                     rc = _mm512_or_si512(rc, _mm512_ternarylogic_epi64(hi, value_rev_hi, mask_rev_hi, 0x28));
                 }
-                any |= (candidates[c].fwd ? _mm512_testn_epi64_mask(fwd, fwd) : 0) | (candidates[c].rc ? _mm512_testn_epi64_mask(rc, rc) : 0);
+                agree[c][1] = candidates[c].fwd ? _mm512_testn_epi64_mask(fwd, fwd) : 0;
+                agree[c][0] = candidates[c].rc ? _mm512_testn_epi64_mask(rc, rc) : 0;
+                any |= agree[c][0] | agree[c][1];
             }
-            for(any &= valid; any; any &= any - 1)
-                if(f(i + std::countr_zero(any)))
+            for(any &= valid; any; any &= any - 1) {
+                const unsigned j = std::countr_zero(any);
+                if(f(i + j, [&](const size_t c, const bool forward) -> bool { return (agree[c][forward] >> j) & 1; }))
                     return true;
+            }
         }
         return false;
     }
 #endif
-    for(size_t i = 0; i < no_minimiser; i++)
-        if(f(i))
+    for(size_t i = 0; i < no_minimiser; i++) {
+        auto agrees = [&](const size_t c, const bool forward) {
+            const mask128_t window = texts.window(i, candidates[c].pos);
+            const mask128_t &mask = forward ? common_mask : common_mask_rev;
+            return (((window.lo ^ (forward ? query.value : query.value_rev)) & mask.lo) |
+                    (no_shapes > 0 ? (window.hi ^ (forward ? query.value_hi : query.value_rev_hi)) & mask.hi : 0)) == 0;
+        };
+        if(f(i, agrees))
             return true;
+    }
     return false;
 }
 
