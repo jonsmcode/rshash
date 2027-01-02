@@ -208,6 +208,8 @@ private:
     // size in bits of r1 from which the locate (lookup: twice this size) works out the minimisers of a query ahead and
     // prefetches their lookups and offsets
     uint64_t prefetch_min_bits = uint64_t{1} << 26;
+    // locate: size in bits of r2 from which the same is done for level 2, for the windows that are not on level 1
+    uint64_t prefetch_min_bits2 = uint64_t{1} << 28;
     void initialise_shift();
     // locate: the minimisers (of the deepest level) of the kernels on the last level, worked out when loading. a kernel
     // with another minimiser is not in the text, its lookup in the tables is skipped
@@ -298,7 +300,10 @@ private:
     const inline void get_2words64(uint64_t pos, uint64_t &lo, uint64_t &hi);
     // the state of one level of the streaming locate: the rolling minimiser, the last minimisers that are stored
     // (with their offsets and text windows) and not stored on this level
+    // the level 2 minimiser of a window and its offsets [begin, begin + size) (size 0: not on level 2), worked out ahead
+    struct PreparedSecond { uint64_t minimiser = 0, bucket = 0, begin = 0, size = 0; uint32_t left_position = 0, right_position = 0; };
     struct LocateLevel {
+        const PreparedSecond *given = nullptr;   // level 2, locate with ahead = 2: this window
         uint64_t minimiser = 0;
         size_t left_position = 0, right_position = 0;
         bool rolling = false;
@@ -327,6 +332,8 @@ private:
     inline int64_t matching_bases(const seqan3::bitpacked_sequence<seqan3::dna4> &, const int64_t, const uint64_t, const bool, const int64_t);
     inline QueryWindow window_of(const seqan3::bitpacked_sequence<seqan3::dna4> &, const int64_t);
     void initialise_common_masks();
+    template<typename Prepared>
+    inline void prepare_second_level(const Prepared *, PreparedSecond *, const int64_t);
     // the streaming lookup: the query window with its shapes, and the text window of the last match, which is extended
     // along the query
     template<int no_shapes>
@@ -341,9 +348,9 @@ private:
     template<int max_level, int no_shapes, bool use_ht, bool locate>
     void initialise_streaming_lookup();
     struct OffsetRange { uint64_t begin, size; };
-    template<int l, int max_level, int no_shapes, bool ahead>
+    template<int l, int max_level, int no_shapes, int ahead>
     inline bool locate_on_levels(LocateLevel *, const uint64_t, const uint64_t, const QueryWindow &, const uint64_t, const OffsetRange, std::vector<uint64_t> &, uint64_t &, uint64_t &, FirstHit * = nullptr);
-    template<int max_level, int no_shapes, bool use_ht, bool ahead, LocateMode mode = LocateMode::all>
+    template<int max_level, int no_shapes, bool use_ht, int ahead, LocateMode mode = LocateMode::all>
     bool streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dna4>&, std::vector<uint64_t>&, uint64_t &, uint64_t &);
     template<int no_shapes, bool use_ht, bool locate>
     uint64_t lookup1(const std::vector<mask128_t> &);
@@ -534,7 +541,7 @@ public:
     // shape matches at a text window whose kernel is infrequent on some level or a hash table shape matches at a text
     // window whose kernel is frequent on all levels (these text windows are disjoint, so locate counts both)
     // also prefetch for smaller first levels (before load, for tests)
-    void set_prefetch_min_bits(uint64_t bits) { prefetch_min_bits = bits; }
+    void set_prefetch_min_bits(uint64_t bits) { prefetch_min_bits = prefetch_min_bits2 = bits; }
     void set_ll_always(bool always) { ll_always = always; }
     // the streaming locate reports no positions for windows with more than max hits (they still count as found), their
     // lists on the last level are not read
@@ -830,6 +837,55 @@ inline int64_t RSHash::matching_bases(const seqan3::bitpacked_sequence<seqan3::d
             return std::min<int64_t>(max, n + (std::countr_zero(difference) >> 1));
     }
     return max;
+}
+
+// the level 2 minimisers of the n <= 128 windows of a block that are not on level 1, their lookups and offsets are prefetched as
+// those of level 1: every step for all of them before the next one
+template<typename Prepared>
+inline void RSHash::prepare_second_level(const Prepared *block, PreparedSecond *second, const int64_t n)
+{
+    std::array<uint8_t, 128> news;
+    int64_t no_new = 0;
+    uint64_t minimiser = 0;
+    size_t left = 0, right = 0;
+    int64_t last = -2;   // the last window with a level 2 minimiser
+    for(int64_t i = 0; i < n; i++) {
+        if(block[i].range.size > 0)
+            continue;
+        const uint64_t before = minimiser;
+        if(last == i - 1)
+            update_minimiser<2>(block[i].kernel, block[i].kernel_rev, minimiser, left, right);
+        else
+            minimiser = find_minimiser<2>(block[i].kernel, block[i].kernel_rev, left, right);
+        second[i].minimiser = minimiser;
+        second[i].left_position = left;
+        second[i].right_position = right;
+        if(last < 0 || minimiser != before) {
+            news[no_new++] = i;
+            r2.prefetch(minimiser);
+        }
+        last = i;
+    }
+    for(int64_t j = 0; j < no_new; j++)
+        r2.prefetch_bucket(second[news[j]].minimiser);
+    for(int64_t j = 0; j < no_new; j++) {
+        PreparedSecond &b = second[news[j]];
+        b.bucket = r2.bucket(b.minimiser);
+        r2.prefetch_from(b.minimiser, b.bucket);
+    }
+    for(int64_t j = 0; j < no_new; j++) {
+        PreparedSecond &b = second[news[j]];
+        uint64_t rank;
+        b.size = 0;
+        if(r2.contains_from(b.minimiser, b.bucket, rank)) {
+            minimiser_range<2>(rank, b.begin, b.size);
+            offsets2.prefetch(b.begin);
+        }
+        for(int64_t i = news[j] + 1; i < (j + 1 < no_new ? news[j + 1] : n); i++) {
+            second[i].begin = b.begin;
+            second[i].size = b.size;
+        }
+    }
 }
 
 // the offsets and their text (see Texts)

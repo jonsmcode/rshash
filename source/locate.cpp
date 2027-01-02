@@ -15,6 +15,8 @@ void RSHash::initialise_locatefn_impl()
 {
     // on a large first level the minimisers of a query are worked out ahead and prefetched
     const bool ahead = r1.bitCount() > prefetch_min_bits;
+    // on a large second level those of level 2 as well
+    const bool ahead2 = ahead && r2.bitCount() > prefetch_min_bits2;
     switch (level) {
     case 1:
         streaming_locate_fn = ahead ? &RSHash::streaming_locate_levels<1, no_shapes, use_ht, true> : &RSHash::streaming_locate_levels<1, no_shapes, use_ht, false>;
@@ -24,15 +26,19 @@ void RSHash::initialise_locatefn_impl()
         break;
 
     case 2:
-        streaming_locate_fn = ahead ? &RSHash::streaming_locate_levels<2, no_shapes, use_ht, true> : &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false>;
-        shift_locate_fn     = ahead ? &RSHash::streaming_locate_levels<2, no_shapes, use_ht, true, LocateMode::shift> : &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false, LocateMode::shift>;
+        streaming_locate_fn = ahead2 ? &RSHash::streaming_locate_levels<2, no_shapes, use_ht, 2> :
+                              ahead ? &RSHash::streaming_locate_levels<2, no_shapes, use_ht, 1> : &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false>;
+        shift_locate_fn     = ahead2 ? &RSHash::streaming_locate_levels<2, no_shapes, use_ht, 2, LocateMode::shift> :
+                              ahead ? &RSHash::streaming_locate_levels<2, no_shapes, use_ht, 1, LocateMode::shift> : &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false, LocateMode::shift>;
         unique_locate_fn    = &RSHash::streaming_locate_levels<2, no_shapes, use_ht, false, LocateMode::unique>;
         locate_fn           = &RSHash::locate_kmers<2, no_shapes, use_ht>;
         break;
 
     case 3:
-        streaming_locate_fn = ahead ? &RSHash::streaming_locate_levels<3, no_shapes, use_ht, true> : &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false>;
-        shift_locate_fn     = ahead ? &RSHash::streaming_locate_levels<3, no_shapes, use_ht, true, LocateMode::shift> : &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false, LocateMode::shift>;
+        streaming_locate_fn = ahead2 ? &RSHash::streaming_locate_levels<3, no_shapes, use_ht, 2> :
+                              ahead ? &RSHash::streaming_locate_levels<3, no_shapes, use_ht, 1> : &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false>;
+        shift_locate_fn     = ahead2 ? &RSHash::streaming_locate_levels<3, no_shapes, use_ht, 2, LocateMode::shift> :
+                              ahead ? &RSHash::streaming_locate_levels<3, no_shapes, use_ht, 1, LocateMode::shift> : &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false, LocateMode::shift>;
         unique_locate_fn    = &RSHash::streaming_locate_levels<3, no_shapes, use_ht, false, LocateMode::unique>;
         locate_fn           = &RSHash::locate_kmers<3, no_shapes, use_ht>;
         break;
@@ -300,7 +306,7 @@ inline uint64_t RSHash::match_window(const uint64_t window_lo, const uint64_t wi
 // in_sequence(pos, length) whether pos .. pos+length-1 lies within one sequence.
 // texts: the text of the offsets, if it was read (read_texts): most offsets do not match, they are skipped eight at a time
 template<int level, int no_shapes, typename WindowAt, typename InSequence>
-inline bool RSHash::locate_windows(const uint64_t *offsets, const size_t no_minimiser,
+[[gnu::always_inline]] inline bool RSHash::locate_windows(const uint64_t *offsets, const size_t no_minimiser,
     const QueryWindow &query, const uint64_t active,
     const size_t left_minimiser_pos, const size_t right_minimiser_pos,
     std::vector<uint64_t> &positions, uint64_t &no_positions, WindowAt &&window_at, InSequence &&in_sequence, FirstHit *const first, const Texts *const texts)
@@ -418,14 +424,22 @@ inline bool RSHash::locate_offsets(uint64_t *offsets, const size_t p, const size
 
 // looks up a query window on the levels l..max_level: on the first one that stores its minimiser. false if none does,
 // the minimiser of the deepest level is then levels[max_level - 1].minimiser.
-// ahead: the minimiser of level 1 is given in levels[0], ahead_range are its offsets in offsets1 (none: it is not stored)
-template<int l, int max_level, int no_shapes, bool ahead>
-inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel, const uint64_t kernel_rev,
+// ahead: the minimiser of level 1 is given in levels[0], ahead_range are its offsets in offsets1 (none: it is not stored).
+// 2: that of level 2 and its offsets are in levels[1].given
+template<int l, int max_level, int no_shapes, int ahead>
+[[gnu::always_inline]] inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel, const uint64_t kernel_rev,
     const QueryWindow &query, const uint64_t active, const OffsetRange ahead_range,
     std::vector<uint64_t> &positions, uint64_t &no_positions, uint64_t &found_kmers, FirstHit *const first)
 {
     LocateLevel &c = levels[l - 1];
-    if constexpr (l > 1 || !ahead) {
+    constexpr bool given = l == 2 && ahead == 2;
+    if constexpr (given) {
+        c.minimiser = c.given->minimiser;
+        c.left_position = c.given->left_position;
+        c.right_position = c.given->right_position;
+        c.rolling = true;
+    }
+    else if constexpr (l > 1 || !ahead) {
         if(c.rolling)
             update_minimiser<l>(kernel, kernel_rev, c.minimiser, c.left_position, c.right_position);
         else {
@@ -440,6 +454,11 @@ inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel,
         if constexpr (l == 1 && ahead) {
             p = ahead_range.begin;
             n = ahead_range.size;
+            on_level = n > 0;
+        }
+        else if constexpr (given) {
+            p = c.given->begin;
+            n = c.given->size;
             on_level = n > 0;
         }
         else {
@@ -489,7 +508,7 @@ inline bool RSHash::locate_on_levels(LocateLevel *levels, const uint64_t kernel,
 // mode shift: a window that continues the match of the previous one in a unique run of the text is not searched, it has
 // this one hit (see unique_runs). mode unique: the query is a sequence of the text or its reverse complement, positions
 // gets the (padded) query windows that find nothing but themselves
-template<int max_level, int no_shapes, bool use_ht, bool ahead, RSHash::LocateMode mode>
+template<int max_level, int no_shapes, bool use_ht, int ahead, RSHash::LocateMode mode>
 bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dna4> &query,
     std::vector<uint64_t> &positions, uint64_t &found_kmers, uint64_t &no_positions)
 {
@@ -589,8 +608,9 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
         no_pending = 0;
     };
 
-    // given: the minimiser of level 1 and its offsets were worked out ahead
-    auto search = [&]<bool given>(const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const OffsetRange range) {
+    // given: as ahead of locate_on_levels. always inlined as what it calls: left to the compiler some of the variants were up to
+    // 20% slower
+    auto search = [&]<int given>(const int64_t w, const QueryWindow &window, const uint64_t kernel, const uint64_t kernel_rev, const uint64_t active, const OffsetRange range) __attribute__((always_inline)) {
         const uint64_t found_before = found_kmers, positions_before = no_positions;
         FirstHit *const first = mode == LocateMode::shift ? &first_hit : nullptr;
         first_hit.found = false;
@@ -644,6 +664,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
     constexpr int64_t block_size = 128;
     struct Prepared { QueryWindow window; uint64_t kernel, kernel_rev, minimiser, bucket; OffsetRange range; uint32_t left_position, right_position; };
     std::array<Prepared, ahead ? block_size : 1> block;
+    std::array<PreparedSecond, ahead == 2 ? block_size : 1> second;
     uint64_t block_minimiser = 0;
     size_t block_left = 0, block_right = 0;   // the first update finds the minimiser
     auto prepare = [&](const int64_t n) {
@@ -684,12 +705,16 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
             for(int64_t i = news[j] + 1; i < (j + 1 < no_new ? news[j + 1] : n); i++)
                 block[i].range = p.range;
         }
+        if constexpr (ahead == 2)
+            prepare_second_level(block.data(), second.data(), n);
     };
     auto search_prepared = [&](const int64_t w, const Prepared &p, const uint64_t active) {
         levels[0].minimiser = p.minimiser;
         levels[0].left_position = p.left_position;
         levels[0].right_position = p.right_position;
-        search.template operator()<true>(w, p.window, p.kernel, p.kernel_rev, active, p.range);
+        if constexpr (ahead == 2)
+            levels[1].given = &second[&p - block.data()];
+        search.template operator()<ahead>(w, p.window, p.kernel, p.kernel_rev, active, p.range);
     };
 
     if constexpr (mode == LocateMode::shift) {
@@ -827,7 +852,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
                 levels[0].rolling = true;   // for the next window, if it is not prepared
             }
             else
-                search.template operator()<false>(w, window, kernel, kernel_rev, active, OffsetRange{0, 0});
+                search.template operator()<0>(w, window, kernel, kernel_rev, active, OffsetRange{0, 0});
 
             if(at_anchor)
                 misses = 0;
@@ -863,7 +888,7 @@ bool RSHash::streaming_locate_levels(const seqan3::bitpacked_sequence<seqan3::dn
             uint64_t kernel, kernel_rev;
             kernel_of<no_shapes>(rolling, kernel, kernel_rev);
             const QueryWindow window = rolling;
-            search.template operator()<false>(w, window, kernel, kernel_rev, active, OffsetRange{0, 0});
+            search.template operator()<0>(w, window, kernel, kernel_rev, active, OffsetRange{0, 0});
         }
     }
     else {
